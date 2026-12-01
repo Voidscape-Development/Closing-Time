@@ -303,7 +303,7 @@ can zoom to 100% to check text at the size it goes to air.
 - **Changed settings.** A dot on the Layout, Style or Background tab means something there differs
   from a new section of that type.
 - **Starting points.** The **Roll** menu holds Fonts, the Style Library, import and export, and a
-  few templates to start a roll from.
+  templates to start a roll from: stream, film, event, podcast, tournament and a simple list.
 
 | Key | Does |
 |---|---|
