@@ -325,6 +325,12 @@ struct RollTemplate {
 	std::function<QVector<Section>()> build;
 };
 
+/* A template's placeholder text, under Designer.Template.<key>. */
+QString tt(const char *key)
+{
+	return moduleText(QByteArray("Designer.Template.").append(key).constData());
+}
+
 Section withText(SectionType type, const QString &text, const QString &secondary = QString())
 {
 	Section section = Section::makeDefault(type);
@@ -334,17 +340,35 @@ Section withText(SectionType type, const QString &text, const QString &secondary
 	return section;
 }
 
-Section withEntries(SectionType type, const QVector<QPair<QString, QString>> &rows)
+/* Each row fills text, secondaryText, subtitle and secondarySubtitle in turn, over the type's own
+ * default entry so a card keeps its picture size and a list its look. */
+Section withEntries(SectionType type, const QVector<QStringList> &rows)
 {
 	Section section = Section::makeDefault(type);
+	const Entry base = section.entries.isEmpty() ? Entry{} : section.entries.front();
 	section.entries.clear();
-	for (const auto &[text, secondary] : rows) {
-		Entry entry;
-		entry.text = text;
-		entry.secondaryText = secondary;
+	for (const QStringList &row : rows) {
+		Entry entry = base;
+		entry.text = row.value(0);
+		entry.secondaryText = row.value(1);
+		entry.subtitle = row.value(2);
+		entry.secondarySubtitle = row.value(3);
 		section.entries.append(entry);
 	}
 	return section;
+}
+
+QVector<QStringList> repeated(const QStringList &row, int count)
+{
+	return QVector<QStringList>(count, row);
+}
+
+Section sticky(const QString &text)
+{
+	Section block = Section::makeDefault(SectionType::StickyBlock);
+	block.label = tt("ThanksCard");
+	block.children = {withText(SectionType::Title, text)};
+	return block;
 }
 
 const QVector<RollTemplate> &rollTemplates()
@@ -352,48 +376,108 @@ const QVector<RollTemplate> &rollTemplates()
 	static const QVector<RollTemplate> templates = {
 		{"Designer.Template.Stream",
 		 [] {
-			 Section thanks = Section::makeDefault(SectionType::StickyBlock);
-			 thanks.label = moduleText("Designer.Template.ThanksCard");
-			 thanks.children.push_back(
-				 withText(SectionType::Title, moduleText("Designer.Template.ThanksText")));
 			 return QVector<Section>{
-				 withText(SectionType::TitleWithSubtitle, moduleText("Designer.Template.ShowName"),
-					  moduleText("Designer.Template.ShowTagline")),
-				 withText(SectionType::Header, moduleText("Designer.Template.Team")),
-				 withEntries(SectionType::Bridged, {{moduleText("Designer.Template.Host"),
-								     moduleText("Designer.Template.Name")},
-								    {moduleText("Designer.Template.Moderator"),
-								     moduleText("Designer.Template.Name")}}),
+				 withText(SectionType::TitleWithSubtitle, tt("ShowName"), tt("ShowTagline")),
+				 withText(SectionType::Header, tt("Team")),
+				 withEntries(SectionType::Bridged, {{tt("Host"), tt("Name")},
+								    {tt("Moderator"), tt("Name")},
+								    {tt("Editor"), tt("Name")},
+								    {tt("Graphics"), tt("Name")}}),
 				 Section::makeDefault(SectionType::SectionDivider),
-				 withText(SectionType::Header, moduleText("Designer.Template.Supporters")),
-				 withEntries(SectionType::MultiTextList,
-					     {{moduleText("Designer.Template.Name"), QString()},
-					      {moduleText("Designer.Template.Name"), QString()},
-					      {moduleText("Designer.Template.Name"), QString()}}),
-				 thanks,
+				 withText(SectionType::Header, tt("TopSupporters")),
+				 withEntries(SectionType::Bridged, repeated({tt("Name"), tt("Amount")}, 3)),
+				 withText(SectionType::Header, tt("Supporters")),
+				 withEntries(SectionType::MultiTextList, repeated({tt("Name")}, 9)),
+				 Section::makeDefault(SectionType::SectionDivider),
+				 withText(SectionType::Header, tt("FollowAlong")),
+				 withEntries(SectionType::MultiIconList, repeated({tt("Handle")}, 4)),
+				 sticky(tt("ThanksText")),
 			 };
 		 }},
 		{"Designer.Template.Film",
 		 [] {
 			 return QVector<Section>{
-				 withText(SectionType::Title, moduleText("Designer.Template.ShowName")),
-				 withText(SectionType::Header, moduleText("Designer.Template.Cast")),
-				 withEntries(SectionType::Bridged, {{moduleText("Designer.Template.Role"),
-								     moduleText("Designer.Template.Name")},
-								    {moduleText("Designer.Template.Role"),
-								     moduleText("Designer.Template.Name")}}),
-				 withText(SectionType::Header, moduleText("Designer.Template.Crew")),
-				 withEntries(SectionType::TitleSubtitleList, {{moduleText("Designer.Template.Role"),
-									       moduleText("Designer.Template.Name")}}),
+				 withText(SectionType::Title, tt("ShowName")),
+				 withEntries(SectionType::TitleSubtitleList, {{tt("DirectedBy"), tt("Name")},
+									      {tt("WrittenBy"), tt("Name")},
+									      {tt("ProducedBy"), tt("Name")}}),
+				 withText(SectionType::Header, tt("Starring")),
+				 withEntries(SectionType::MultiCardList, repeated({tt("Name"), tt("Role")}, 4)),
+				 withText(SectionType::Header, tt("Cast")),
+				 withEntries(SectionType::Bridged, repeated({tt("Role"), tt("Name")}, 5)),
+				 withText(SectionType::Header, tt("Crew")),
+				 withEntries(SectionType::Bridged, {{tt("Cinematography"), tt("Name")},
+								    {tt("EditedBy"), tt("Name")},
+								    {tt("MusicBy"), tt("Name")},
+								    {tt("Role"), tt("Name")}}),
+				 withText(SectionType::Header, tt("Music")),
+				 Section::makeDefault(SectionType::MultiStackedList),
+				 withText(SectionType::Header, tt("SpecialThanks")),
+				 withEntries(SectionType::MultiTextList, repeated({tt("Name")}, 6)),
+				 Section::makeDefault(SectionType::Paragraph),
+				 sticky(tt("TheEnd")),
+			 };
+		 }},
+		{"Designer.Template.Event",
+		 [] {
+			 return QVector<Section>{
+				 withText(SectionType::TitleWithSubtitle, tt("EventName"), tt("EventDate")),
+				 withText(SectionType::Header, tt("Speakers")),
+				 withEntries(SectionType::MultiCardList, repeated({tt("Name"), tt("Talk")}, 4)),
+				 withText(SectionType::Header, tt("Organizers")),
+				 withEntries(SectionType::TitleSubtitleList, repeated({tt("Name"), tt("Role")}, 3)),
+				 withText(SectionType::Header, tt("Sponsors")),
+				 Section::makeDefault(SectionType::MultiLogoList),
+				 withText(SectionType::Paragraph, tt("EventThanks")),
+				 withText(SectionType::QrCode, tt("ScanSlides")),
+				 sticky(tt("ThanksText")),
+			 };
+		 }},
+		{"Designer.Template.Podcast",
+		 [] {
+			 return QVector<Section>{
+				 withText(SectionType::TitleWithSubtitle, tt("ShowName"), tt("EpisodeTitle")),
+				 withText(SectionType::Header, tt("Hosts")),
+				 withEntries(SectionType::TitleSubtitleList, repeated({tt("Name"), tt("Handle")}, 2)),
+				 withText(SectionType::Header, tt("Guest")),
+				 withEntries(SectionType::CardList, {{tt("Name"), tt("Role")}}),
+				 withText(SectionType::Header, tt("Production")),
+				 withEntries(SectionType::Bridged, {{tt("Producer"), tt("Name")},
+								    {tt("AudioEngineer"), tt("Name")},
+								    {tt("Editor"), tt("Name")}}),
+				 withText(SectionType::Header, tt("Music")),
+				 Section::makeDefault(SectionType::StackedList),
+				 withText(SectionType::Header, tt("ListenEverywhere")),
+				 withEntries(SectionType::MultiIconList, repeated({tt("Handle")}, 4)),
+				 Section::makeDefault(SectionType::QrCode),
+			 };
+		 }},
+		{"Designer.Template.Tournament",
+		 [] {
+			 return QVector<Section>{
+				 withText(SectionType::TitleWithSubtitle, tt("TournamentName"), tt("EventDate")),
+				 withText(SectionType::Header, tt("Champions")),
+				 withEntries(SectionType::MultiCardList, repeated({tt("Name"), tt("TeamName")}, 4)),
+				 withText(SectionType::Header, tt("Teams")),
+				 withEntries(SectionType::MultiTextList, repeated({tt("TeamName")}, 8)),
+				 withText(SectionType::Header, tt("Broadcast")),
+				 withEntries(SectionType::Bridged, {{tt("PlayByPlay"), tt("Name")},
+								    {tt("Analyst"), tt("Name")},
+								    {tt("Observer"), tt("Name")},
+								    {tt("Director"), tt("Name")}}),
+				 withText(SectionType::Header, tt("Partners")),
+				 Section::makeDefault(SectionType::MultiLogoList),
+				 sticky(tt("SeeYouNext")),
 			 };
 		 }},
 		{"Designer.Template.Simple",
 		 [] {
 			 return QVector<Section>{
-				 withText(SectionType::Title, moduleText("Designer.Template.ShowName")),
-				 withEntries(SectionType::TextList,
-					     {{moduleText("Designer.Template.Name"), QString()},
-					      {moduleText("Designer.Template.Name"), QString()}}),
+				 withText(SectionType::Title, tt("ShowName")),
+				 withText(SectionType::Header, tt("ThankYou")),
+				 withEntries(SectionType::TextList, repeated({tt("Name")}, 6)),
+				 Section::makeDefault(SectionType::Spacer),
+				 withText(SectionType::Title, tt("ThanksText")),
 			 };
 		 }},
 	};
