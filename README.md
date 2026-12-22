@@ -311,9 +311,14 @@ and forty general symbols — is also offered wherever a roll takes a picture: t
 beside a logo field or an Icon List's entries. An icon is drawn in the color, gradient, outline and
 shadow of the text beside it.
 
-Lists can **sort** themselves (by text, surname or second text), **leave out repeated rows**,
-**balance** their columns, and **re-sync** from where they were imported — a CSV file, an address,
-or a Google Sheet anyone with the link can view. A text style has **letter spacing**, a **case**
+Lists can **sort** themselves (by text, surname or second text), **leave out repeated rows** and
+**balance** their columns. A list can also be **bound to a source** — a CSV file, an address, or a
+Google Sheet anyone with the link can view: **Re-sync** reads it again, **Read again each time the
+roll starts** does that for you in the background, and the `RefreshLists` websocket request does
+it on demand. Set a list's source to `feed:name` and a bot can push its rows while you are live
+with the `SetList` request (`sourceName`, `feed`, `rows` as CSV text, optional `append`) — tonight's
+subscribers, say. New rows are drawn without restarting the roll, and the roll keeps the last rows
+it was given, so it never waits on the network. A text style has **letter spacing**, a **case**
 (uppercase, small caps…) and **shrink to fit**, which sets a long name smaller instead of wrapping it.
 
 The designer shows how long the roll runs, counting a closing card's hold, and clicking a

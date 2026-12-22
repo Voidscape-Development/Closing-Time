@@ -52,6 +52,7 @@ src/
   plugin-main.cpp          module entry; registers the source and the global signal
   model/
     CreditsModel.{hpp,cpp} TextStyle, StylePreset, LogoRef, Entry, Section, Document + obs_data (de)serialization
+    Schema.hpp             Field<T>: a struct's plain fields described once, for saving, loading and the editor
     Background.{hpp,cpp}   BackgroundPanel, the slots a section holds them in, and BackgroundPreset
     Gradient.{hpp,cpp}     GradientSpec and its stops, shared by a text fill and a panel alike
     BridgeArt.{hpp,cpp}    the table of bridge types and the SVG tile each one is drawn from
@@ -98,6 +99,7 @@ src/
     FontPickerDialog.{hpp,cpp} picking a family and one of its faces, with no size in it
   util/
     CsvParser.{hpp,cpp}     RFC 4180 parser and delimiter guessing
+    ListSource.{hpp,cpp}    reads a bound list's rows from a file or a link (Qt Network; plugin only)
     FontFiles.{hpp,cpp}     which file on this machine a font family came out of
 ```
 
@@ -112,43 +114,27 @@ A `Document` is a canvas (`width`, `height`, `background`), playback settings
 `scrollPosition`), an `EndingActionConfig`, a list of `StylePreset`s, and an ordered list of
 `Section`s.
 
-`Section` is a single struct covering all twenty types rather than a class hierarchy. The
-fields a given type actually uses are described by five predicates —
-`sectionUsesText/Logos/Entries/Columns/Subtitles` — which drive both the layout switch and the
-editor's field visibility, plus `sectionUsesSecondaryText`, derived from two of them rather than
-tabulated because "it carries two texts" is true of a bridged row, a title/subtitle pair and a
-heading with a line under it alike, however differently the three are laid out. One struct keeps serialization trivial and
-makes changing a section's type in the designer a non-destructive operation: nothing is thrown
-away, the unused fields simply stop being read.
+`Section` is a single struct rather than a class hierarchy, and what it is is its **shape**
+(`SectionShape`): a `kind` -- heading, list, bridged rows, paragraph, table, QR code, divider,
+spacer, sticky block, group, row, action, page break -- and the few switches a kind has: a heading
+is a title or a header, with or without a subtitle, with a logo beside it or a logo alone; a list
+holds one of six things (`SectionListContent`) over one column or several. What a section uses
+(`usesText/Logos/Entries/Columns/Subtitles/SecondaryText`) is computed from the shape instead of
+tabulated per type, and those answers drive the renderer, the editor's rows and the import dialog.
 
-### The section box
+`SectionType` is the *name* of a shape: the gallery's presets, the id a section is saved under and
+the default styling it starts with. `shapeOf` and `typeOf` go between the two, a switch that means
+nothing for a kind is ignored (`SectionShape::operator==` compares what the shape draws), and a
+test holds every type to `typeOf(shapeOf(t)) == t`. One struct keeps serialization trivial and
+makes changing a section's shape in the designer non-destructive: nothing is thrown away, the
+unused fields simply stop being read.
 
-Every section is laid out inside a box rather than across the canvas: `sectionWidth` is the
-share of the canvas width it occupies, `sectionAlign` where that share sits, and `marginX` an
-inset taken off each of the box's own edges. At the defaults — the full width, centered — the box
-*is* the canvas and the result is the plain inset from both edges that a margin has always given.
-
-The box exists because a margin alone can only ever center things: it insets both sides equally,
-so a margin large enough to push a block towards one edge pushes it in from the other by exactly
-as much. Splitting "how wide" from "where" is what lets a run of credits sit hard against one
-side of the frame while still keeping a margin's worth of clear space off that side.
-
-`contentOffsetX` is the third of those and the crudest on purpose: the content's left edge plus a
-number of pixels, either way. It **translates**, and translates *everything the section draws* — a
-heading and the logo beside it move together, keeping the arrangement they were given — where
-narrowing the column instead would reflow the text and move each alignment by a different amount.
-Content nudged past the edge of its own box is drawn there rather than wrapped back inside it: the
-offset is a nudge, and one large enough to leave the canvas is one the preview shows immediately.
-A spacer draws nothing and a sticky block spans the canvas — its children carry offsets of their
-own — so neither reads it.
-
-`Entry::indent` is the same idea one level down: a count of steps, each `Section::indentStep` wide,
-that translates one entry's column within the list. Steps rather than pixels because what an indent
-is *for* is a list with a shape to it — a department over the names under it — and several entries
-line up only if the step is one decision about the list rather than a number typed into each row.
-It translates rather than narrows for the same reason the offset does, so a tab means the same
-thing in a centered list as in a left-aligned one. Every list shape reads it, the multi-column ones
-stepping the entry within its own column rather than off it.
+The plain fields of a section are described once, in `sectionFields()` (`model/Schema.hpp`): each
+`Field<Section>` knows its key, how to save, load and reset itself, its range or choices, and --
+`when(...)` -- which sections have a use for it. `Section::save`/`load` are a loop over that table
+plus the handful of parts that are not plain (styles that seed one another, entries, children), and
+the editor binds its ordinary rows to fields by key (see *Designer window*). A new setting is a
+member, a line in the table and, for a row in the editor, one more line there.
 
 ### Section types
 
@@ -903,25 +889,33 @@ means "how wide" in both places. Markers in a row take no cell.
 
 A group or a row is one top-level section: one layer, one span for the pager, one cache key (the
 hash covers `children`). That is what keeps a group together on a page, and what makes the
-designer's highlight -- which knows sections by top-level index -- outline the whole container for a
-selected child.
+pager never split one. The layout tree still knows every section inside it: each `LayoutBox`
+carries the `path` of the section it belongs to, so the designer's preview selects and outlines a
+child of a container, not just the container.
 
 ### Variables, markup and conditions
 
 `Document::resolved()` is the document as it is drawn, and the renderer never lays out anything
 else (`documentForDrawing`): `{name}` replaced from `variables` (saved, the roll's own) and then
 `ambientVariables` (never saved; `refreshAmbientVariables` asks the clock and the frontend),
-`*`/`**`/`{icon:}` turned into private-use marker characters, lists deduplicated and sorted, and a
+lists deduplicated and sorted, and a
 section whose `condition` fails marked invisible. Indices are unchanged, so everything that names
 a section by index still does. The document that is edited and saved is never touched, which is why
 a sort can be switched off again.
 
-Doing it up front keeps every one of these out of the layout switch. The text primitives read the
-marks (`prepareText`): bold and italic become `QTextLayout` format ranges, and an icon becomes one
-placeholder letter, transparent and letter-spaced to the icon's width, that `paintStyledLayout`
-draws the icon over through `paintInkedArt` -- so wrapping, alignment and measuring need no notion
-of an inline object, and the glyph path of the effects route simply skips those letters.
-`Document::markup` gates all of it and defaults to off for a roll saved before schema 3.
+Every text of the resolved document is **markup**, whichever way the roll is set: with
+`Document::markup` on, what was typed with its variables filled in (`expandVariables`, which
+escapes a value so that it reads as itself whatever it holds); with it off -- the default for a
+roll saved before schema 3 -- the text escaped whole (`escapeMarkup`). So the renderer has one
+thing to read and no flag to ask about.
+
+`parseMarkup` turns markup into a `RichText`: the words, and `TextRun`s over them -- bold, italic,
+or an inline icon over the one placeholder character holding its place. That is all the renderer is
+given (`prepareText`): a styled run becomes a `QTextLayout` format range, and an icon's placeholder
+is set transparent and letter-spaced to the icon's width, which `paintStyledLayout` then draws the
+icon over through `paintInkedArt` -- so wrapping, alignment and measuring need no notion of an
+inline object. Nothing is signaled in-band: an earlier cut marked runs with private-use characters
+in the string, which ate the same code points out of text set in an icon font.
 
 The source re-asks for ambient values once a second (`refreshAmbient`) and lays the roll out again
 only when the *resolved* content changed, so a `{time}` nobody typed costs nothing. A change to
@@ -977,18 +971,27 @@ edge rather than repeating the last row of ink, and records where it sits in `QI
 consumer fits its draws to that (`fitToPicture`). On a typical roll it is an order of magnitude less
 memory and upload, for about a millisecond per chunk on the render thread.
 
-**A long list paints only the rows a chunk shows.** Painting every row of a four-hundred-name list into
-every one of its chunks, and letting the clip discard nearly all of it, made the list cost its length
-squared. The layout pass records each row's height (`RowLedger`), and painting a chunk skips the rows
-that cannot reach it by those heights -- grown by everything the section paints outside a row -- and
-paints only the rest. Rows are still placed from exact heights, so nothing below a skipped row moves.
+**Laid out once, into a tree.** `layoutSection` measures and places a section and appends a
+`LayoutNode` for it: a rectangle, the section it stands for, children, and at the leaves a `paint`
+closure that draws one thing -- a line of text, a logo, a panel, a leader -- at the place layout gave
+it. Nothing is laid out twice: an earlier cut ran the same function once with no painter to measure
+and again with one to draw, for every chunk of every picture. Now rasterizing a chunk is a walk of
+the tree (`paintNode`) that skips every node whose rectangle, grown by what the section can paint
+outside it, cannot reach the chunk -- so a four-hundred-name list paints only the rows a chunk shows
+without the list knowing anything about chunks. A panel that sits behind something whose size is
+only known once it is laid out is added after it and moved before it in the child list (`slipUnder`),
+rather than measured first.
 
-**Two-pass layout, kept.** `layoutSection()` takes an optional `QPainter`; with a null painter it
-measures, with a painter it draws. Both passes run the identical code, so measurement and painting
-cannot drift apart. The split into layout and painting is made at the section boundary -- the layout
-pass produces placed layers and boxes, painting consumes one layer at a time -- rather than by turning
-every text run, gradient and shadow into data for a separate painter to replay, which nothing would
-consume and which would put the renderer's fidelity at risk for no gain.
+Everything else a layout reports is read off the same tree by `flatten`: the boxes the designer's
+overlay and hit-testing use (each with its section's path), animated logos, sticky blocks and the
+cues of action markers. A row of side-by-side cells lays each cell out once and shifts its node to
+the height the tallest one gave. Paint closures resolve logos and SVG art through the `Tools` they
+are handed at paint time, not at layout time, which is what keeps file-dependency recording (below)
+inside the rasterize that reads the file.
+
+The renderer switches on a section's `kind`. A heading is one path -- the plain shapes are the
+title/subtitle stack with an empty subtitle -- and every list is one grid of rows and cells in which
+only the cell differs by `SectionListContent`; a list that does not use columns is the grid with one.
 
 **Content keys.** Every layer carries a hash of everything its pixels depend on: the section as
 written, every style and panel it draws with as resolved through the presets (so editing a preset
@@ -1427,15 +1430,21 @@ The editor keeps one widget set and hides the rows that do not apply to the sele
 (`QFormLayout::setRowVisible`, Qt 6.4+) rather than rebuilding, which keeps focus and scroll
 position stable while clicking down the section list.
 
-**The picker asks three easy questions rather than one hard one.** Twenty types in one list is
-every shape the roll can hold and no way to find the one wanted, because they are not twenty
-different things: they are two headings, a list, a bridged row and three others, crossed with
+**The picker asks three easy questions rather than one hard one.** Thirty-odd types in one list is
+every shape the roll can hold and no way to find the one wanted, because they are not thirty
+different things: they are two headings, a list, a bridged row and a few others, crossed with
 whether a subtitle is stacked under it, whether a logo sits beside it, what a list holds and how
-many columns it runs over. So the picker offers seven base types with those switches beside it, and
-`composeSectionType`/`decomposeSectionType` map between the two. Both live in the model, because
-taking a type apart is a property of the type table rather than of this window, and because a
-mapping that has to be exactly reversible is worth a test that needs no window on screen. Nothing
-about persistence changes: the document still carries all twenty ids.
+many columns it runs over. So the picker offers the base types with those switches beside it, and
+the switches *are* the model: the editor builds a `SectionShape` from them and `typeOf` names it
+(`composedType`), `baseTypeOf` says which base a shape is shown under. Nothing about persistence
+changes: the document still carries a type id per section.
+
+**Plain rows are bound to the schema.** A spin box, check box or combo that is nothing but a widget
+over one field is listed once, by the field's key (`boundRows`). Showing a section, reading it back
+and deciding whether the row applies are three loops over that list: the value goes through
+`Field::get`/`set`, and visibility is the field's own `uses` predicate asked of the section as the
+editor currently has it. Rows with behavior of their own -- the text boxes, the logo pickers, the
+bridge art that changes what other rows mean -- are still written by hand.
 
 **The settings are dealt out into four tabs rather than stacked in one column** — *Content*,
 *Layout*, *Style*, *Background* (`EditorTab`). Fifteen groups one under the next was everything
@@ -1715,11 +1724,25 @@ branch off `sectionUsesSecondaryText` and differ only in what the fields are cal
 what makes a spreadsheet of roles and names import into either shape unchanged. Import
 replaces or appends, per a checkbox.
 
-The source can be an http(s) address as well as a file (`readImportSource`); a Google Sheets link
-is rewritten to the sheet's CSV export. The section remembers where its rows came from and how each
-column was read (`importSource`, `importMapping`, `importHeader`), which is all **Re-sync** needs to
-read them again without the dialog. The fetch is Qt Network, on the UI thread, behind a modal
-window -- it is a button the user pressed, not something a roll does by itself.
+**A list is bound to its source.** What an import leaves on the section is a `ListBinding`: the
+source, how each column is read, whether the first row is a header, and whether to read it again
+each time the roll starts. The entries the section holds are the last rows the source gave, saved
+with the roll -- so a roll draws the same with the sheet unreachable, and reading the source is
+never on the path to a frame. A source is one of three things:
+
+- a file, or an http(s) address (`readListSource`, `util/ListSource`); a Google Sheets link is
+  rewritten to the sheet's CSV export. Read by **Re-sync** in the designer (on the UI thread, behind
+  the button the user pressed), by the `RefreshLists` vendor request, and at each start for a
+  binding marked `live` -- those two on Qt's thread pool (`refreshLists`), which reads the roll's
+  settings again once the rows are in, fills the lists (`Document::fillLists`) and hands the result
+  to `obs_source_update`. A source that cannot be read logs a warning and leaves its lists alone;
+- `feed:name`, which is never read: rows arrive by the `SetList` vendor request, as delimited text,
+  and go to every list bound to that feed through the list's own mapping -- in place of what it
+  holds or appended to it. With no mapping the columns are an entry's cells in order.
+
+New rows are data from outside, like a variable: `update` compares the new content against the old
+with its variables and bound rows carried over (`takeBoundRows`), and when nothing else differs the
+roll is laid out again under the frame and carries on rather than restarting.
 
 The mapping sits in a panel beside the preview rather than in a strip above it: one row per
 column, scrolling down as far as the file is wide, so a dozen-column spreadsheet needs no
@@ -1940,9 +1963,17 @@ same reason: reporting it would send the user after a font nothing uses.
 
 ### Addressed since the first cut
 
+- Five structural changes with no change to what a saved roll draws (the harness's pictures are
+  byte-identical across them): layout produces a tree that painting, culling and the designer's
+  boxes all read (*Render pipeline*); a section is a shape rather than one of thirty type names, and
+  the renderer has one heading path and one list grid (*Data model*); plain fields are described
+  once in a schema that persistence and the editor's rows both run off; markup is parsed into text
+  runs instead of marker characters (*Variables, markup and conditions*); and the designer's section
+  list is a `QAbstractItemModel` over the document (*Designer window*).
+
 - Containers (`Group`, `Row`), `Table`, nested sticky blocks, variables and inline markup, the
   built-in icon pack, typography options (letter spacing, case, shrink to fit), list options (sort,
-  dedupe, balanced columns, conditions, URL import with re-sync), fitting to a media source's
+  dedupe, balanced columns, conditions, lists bound to a file, a link or a websocket feed), fitting to a media source's
   length, and a list of further ending actions (`Document::endingActions`, edited from the Roll
   menu and run from `advance` by their own delays). Undo now outlives the window.
 
@@ -2030,7 +2061,7 @@ same reason: reporting it would send the user after a font nothing uses.
 - The section editor's style groups fold away like the rows above them, and a group can now be both
   switched off and folded — the checkbox and the disclosure triangle side by side, saying different
   things.
-- The section editor asks for a base type and a few switches rather than one of twenty types, and
+- The section editor asks for a base type and a few switches rather than one of thirty-odd types, and
   its rows are gathered into groups that fold away, every one of them opening folded.
 - Adding or duplicating a section asks what it is called, so a roll of forty reads as a list of
   names rather than of types. The name is optional and the field stays in the editor for changing
@@ -2136,7 +2167,7 @@ that the leader hangs a fixed distance below the top line of the block, and that
 asserted now, with the two regimes checked separately underneath it.
 
 Renderer and parser changes before the harness existed were validated with the same approach in
-an ad-hoc form, covering the `obs_data` round trip for all twenty section types, measure/render
+an ad-hoc form, covering the `obs_data` round trip for every section type, measure/render
 agreement, tile contiguity and the tile-height cap, alpha format, hidden-section handling,
 and the CSV parser's quoting/line-ending/delimiter-detection cases.
 
