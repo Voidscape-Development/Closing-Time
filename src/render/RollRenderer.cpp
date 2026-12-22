@@ -2003,8 +2003,7 @@ double sectionBleed(const Document &document, const Section &section)
 	 * too -- and a divider counts whatever its center holds, since its rule is inked by
 	 * the same style and can carry the same shadow with nothing but artwork in it.
 	 */
-	if (!(section.shape.usesText() || section.shape.usesLogos() ||
-	      section.type() == SectionType::SectionDivider))
+	if (!(section.shape.usesText() || section.shape.usesLogos() || section.shape.kind == SectionKind::Divider))
 		return bleed;
 
 	bleed = std::max({bleed, document.effectiveStyle(section).effectBleed(),
@@ -2092,7 +2091,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 	 * Left before anything below can measure it, so that it cannot take up room by accident. A page
 	 * break is a marker too: drawn by the overlay as a line, and read by the pages timeline.
 	 */
-	if (section.type() == SectionType::Action || section.type() == SectionType::PageBreak) {
+	if (section.shape.isMarker()) {
 		if (self) {
 			node.rect = QRectF(frameX, top, frameWidth, 0);
 			node.box = static_cast<int>(LayoutBox::Kind::Action);
@@ -2139,7 +2138,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 	 * A sticky block is the exception: it spans its frame whatever these say, because what it
 	 * holds is whole sections and each of them carries a box of its own.
 	 */
-	const bool spansCanvas = section.type() == SectionType::StickyBlock;
+	const bool spansCanvas = section.shape.kind == SectionKind::Sticky;
 
 	const qreal boxWidth = spansCanvas || frame.fill ? frameWidth
 							 : std::clamp(section.sectionWidth, 0.0, 1.0) * frameWidth;
@@ -2160,20 +2159,31 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 
 	const SectionPanels panels(self, document, section);
 
+	/*
+	 * A panel under something already placed: put down last and then moved to before `at`, which is
+	 * where what it sits behind starts. The thing is laid out once and its size is simply known.
+	 */
+	const auto slipUnder = [&](size_t at, BackgroundSlot slot, const QRectF &box) {
+		if (!panels.wants(slot))
+			return;
+		panels.paint(slot, box);
+		std::rotate(self->children.begin() + at, self->children.end() - 1, self->children.end());
+	};
+
 	int y = top + section.paddingTop;
 	const int contentTop = y;
 
-	switch (section.type()) {
-	case SectionType::Spacer:
+	switch (section.shape.kind) {
+	case SectionKind::Spacer:
 		y += section.spacerHeight;
 		break;
 
 	/* Never reached: a marker -- an Action or a Page Break -- returns at the top of this call. */
-	case SectionType::Action:
-	case SectionType::PageBreak:
+	case SectionKind::Action:
+	case SectionKind::PageBreak:
 		break;
 
-	case SectionType::StickyBlock: {
+	case SectionKind::Sticky: {
 		/*
 		 * The block takes up its slot in the roll exactly as its content would have inline, so
 		 * everything above and below it sits where it always did and the slot goes on scrolling
@@ -2200,12 +2210,12 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::Group:
+	case SectionKind::Group:
 		/* A folder: its children one under the next, inside whatever box the group was given. */
 		y += layoutChildren(self, section, document, tools, y, Frame{contentX, contentWidth});
 		break;
 
-	case SectionType::Row: {
+	case SectionKind::Row: {
 		/*
 		 * Each child in a cell of its own, side by side. A cell's share of the width is the child's
 		 * own section width against its neighbors'; markers take no cell and fire at the row's top.
@@ -2215,7 +2225,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		for (const Section &child : section.children) {
 			if (!child.visible)
 				continue;
-			if (child.type() == SectionType::Action || child.type() == SectionType::PageBreak) {
+			if (child.shape.isMarker()) {
 				layoutSection(self, child, document, tools, y, Frame{contentX, contentWidth});
 				continue;
 			}
@@ -2245,7 +2255,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::Table: {
+	case SectionKind::Table: {
 		/* Columns share the width by weight; a table with none declared is one column of first texts. */
 		QVector<TableColumn> columns = section.tableColumns;
 		if (columns.isEmpty())
@@ -2307,7 +2317,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::SectionDivider: {
+	case SectionKind::Divider: {
 		const DividerLayout divider = layoutDivider(section, style, logos, dividers, contentX, y, contentWidth);
 
 		if (self && divider.height > 0.0) {
@@ -2366,55 +2376,35 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::Title:
-	case SectionType::Header: {
-		/* Measured before it is drawn only when there is a panel to go under it; see SectionPanels. */
-		if (panels.wants(BackgroundSlot::Title)) {
-			const int measured = layoutText(kMeasure, section.text, style, contentX, y, contentWidth);
-			if (measured > 0)
-				panels.paint(BackgroundSlot::Title, QRectF(contentX, y, contentWidth, measured));
-		}
-
-		const int height = layoutText(self, section.text, style, contentX, y, contentWidth);
-		record(LayoutBox::Kind::Text, QRectF(contentX, y, contentWidth, height));
-		y += height;
-		break;
-	}
-
-	case SectionType::TitleWithSubtitle:
-	case SectionType::HeaderWithSubtitle: {
+	case SectionKind::Heading: {
 		/*
-		 * The section's own pair, through the very stack a title/subtitle list lays each of its
-		 * entries out with. A heading with a line under it and a list of one pair are the same
-		 * geometry, so `subtitleGap`, `subtitleFirst` and the empty-line courtesy come across
-		 * whole rather than being written a second time and drifting from it.
+		 * A heading is a line, or a pair, with or without a logo -- or the logo alone. The plain
+		 * shapes are the pair with an empty subtitle, which the stack draws as the one line at the
+		 * one height, so `subtitleGap`, `subtitleFirst` and the empty-line courtesy are written once.
 		 */
-		y += layoutTitleSubtitle(self, section, style, document.effectiveSecondaryStyle(section), section.text,
-					 section.secondaryText, contentX, y, contentWidth, record, &panels);
-		break;
-	}
-
-	case SectionType::LogoTitle:
-	case SectionType::LogoHeader: {
-		const LogoArt art = logos.resolve(section.logo);
-		const QSize size = logoDrawSize(art.poster, section.logo, contentWidth);
-		const int x = contentX + qRound(alignOffset(style.align, contentWidth, size.width()));
-		const QRect box(QPoint(x, y), size);
-		/*
+		if (section.shape.logo == SectionLogo::None) {
+			y += layoutTitleSubtitle(self, section, style, document.effectiveSecondaryStyle(section),
+						 section.text,
+						 section.shape.subtitle ? section.secondaryText : QString(), contentX,
+						 y, contentWidth, record, &panels);
+			break;
+		}
+		if (section.shape.logo == SectionLogo::Only) {
+			const LogoArt art = logos.resolve(section.logo);
+			const QSize size = logoDrawSize(art.poster, section.logo, contentWidth);
+			const int x = contentX + qRound(alignOffset(style.align, contentWidth, size.width()));
+			const QRect box(QPoint(x, y), size);
+			/*
 		 * Behind the artwork's own box rather than the column it was placed in, so a card sits
 		 * under the wordmark rather than running the width of the section. The outset is what
 		 * takes it wider when that is what is wanted.
 		 */
-		panels.paint(BackgroundSlot::Logo, QRectF(box));
-		recordLogo(art, section.logo, box, style);
-		y += size.height();
-		break;
-	}
+			panels.paint(BackgroundSlot::Logo, QRectF(box));
+			recordLogo(art, section.logo, box, style);
+			y += size.height();
+			break;
+		}
 
-	case SectionType::TitleWithLogo:
-	case SectionType::HeaderWithLogo:
-	case SectionType::TitleWithSubtitleAndLogo:
-	case SectionType::HeaderWithSubtitleAndLogo: {
 		/*
 		 * The four shapes differ in what goes in the text column and in nothing else: the column
 		 * is measured, divided from the logo and centered against it the same way whether it holds
@@ -2504,7 +2494,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::Bridged: {
+	case SectionKind::Bridged: {
 		const TextStyle &rightStyle = document.effectiveSecondaryStyle(section);
 		/*
 		 * The two subtitles, and the empty string that stands in for them when the section
@@ -2660,86 +2650,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::TextList: {
-		for (int index = 0; index < section.entries.size(); ++index) {
-			const Entry &entry = section.entries.at(index);
-			const qreal x = indentedX(section, entry, contentX);
-
-			const BackgroundSlot entrySlot = panels.entrySlot(index);
-			if (panels.wants(entrySlot)) {
-				const int measured = layoutText(kMeasure, entry.text, style, x, y, contentWidth);
-				if (measured > 0)
-					panels.paint(entrySlot, QRectF(x, y, contentWidth, measured));
-			}
-
-			const int height = layoutText(self, entry.text, style, x, y, contentWidth);
-			record(LayoutBox::Kind::Text, QRectF(x, y, contentWidth, height));
-			y += height;
-			y += section.entryGap;
-		}
-		if (!section.entries.isEmpty())
-			y -= section.entryGap;
-		break;
-	}
-
-	case SectionType::TitleSubtitleList: {
-		const TextStyle &subtitleStyle = document.effectiveSecondaryStyle(section);
-
-		for (int index = 0; index < section.entries.size(); ++index) {
-			const Entry &entry = section.entries.at(index);
-			const qreal x = indentedX(section, entry, contentX);
-
-			/*
-			 * The entry's panel goes behind the whole pair; the Title and Subtitle panels go
-			 * behind its two lines, which the pair helper puts down as it places each of them.
-			 */
-			const BackgroundSlot entrySlot = panels.entrySlot(index);
-			if (panels.wants(entrySlot)) {
-				const int measured = layoutTitleSubtitle(kMeasure, section, style, subtitleStyle,
-									 entry.text, entry.secondaryText, x, y,
-									 contentWidth, kIgnoreBoxes);
-				if (measured > 0)
-					panels.paint(entrySlot, QRectF(x, y, contentWidth, measured));
-			}
-
-			const int height = layoutTitleSubtitle(self, section, style, subtitleStyle, entry.text,
-							       entry.secondaryText, x, y, contentWidth, record,
-							       &panels);
-			y += height;
-			y += section.entryGap;
-		}
-		if (!section.entries.isEmpty())
-			y -= section.entryGap;
-		break;
-	}
-
-	case SectionType::LogoList: {
-		for (int index = 0; index < section.entries.size(); ++index) {
-			const Entry &entry = section.entries.at(index);
-			const LogoArt art = logos.resolve(entry.logo);
-			const QSize size = logoDrawSize(art.poster, entry.logo, contentWidth);
-			const int x = qRound(indentedX(section, entry, contentX) +
-					     alignOffset(style.align, contentWidth, size.width()));
-			const QRect box(QPoint(x, y), size);
-
-			/*
-			 * Two panels that mean two different things: the entry's runs the width of the
-			 * list, so a striped run of sponsors reads as rows, while the logo's hugs the
-			 * artwork, which is the card behind one mark.
-			 */
-			panels.paint(panels.entrySlot(index),
-				     QRectF(indentedX(section, entry, contentX), y, contentWidth, size.height()));
-			panels.paint(BackgroundSlot::Logo, QRectF(box));
-
-			recordLogo(art, entry.logo, box, style);
-			y += size.height() + section.entryGap;
-		}
-		if (!section.entries.isEmpty())
-			y -= section.entryGap;
-		break;
-	}
-
-	case SectionType::Paragraph: {
+	case SectionKind::Paragraph: {
 		/*
 		 * Each paragraph is its own run, held `paragraphGap` from the next, and each takes the
 		 * Title panel on its own -- a card behind each paragraph rather than one behind the block,
@@ -2767,7 +2678,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::QrCode: {
+	case SectionKind::QrCode: {
 		/*
 		 * The code is placed by the caption's alignment so the two line up whichever way the
 		 * section is set, and is never wider than the column: a code too big for its section is
@@ -2858,39 +2769,30 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		break;
 	}
 
-	case SectionType::StackedList:
-	case SectionType::MultiStackedList:
-	case SectionType::CardList:
-	case SectionType::MultiCardList:
-	case SectionType::IconList:
-	case SectionType::MultiIconList: {
+	case SectionKind::List: {
 		/*
-		 * The three newer kinds of list share one grid, single-column and multi alike: a list in one
-		 * column is a grid of one column, and walking it the same way is what keeps the two shapes of
-		 * each kind drawing the same cell. What differs is only what goes in a cell.
+		 * Every list is one grid: rows of cells over `columns` columns, and one column for a list
+		 * that does not use them. What a cell holds is all that tells the lists apart.
 		 */
 		const int count = section.entries.size();
 		if (count == 0)
 			break;
 
-		const bool stacks = section.shape.stacksLines();
-		const bool cards = section.shape.usesCards();
+		const SectionListContent content = section.shape.content;
 		const int columns = section.shape.usesColumns() ? std::max(1, section.columns) : 1;
 		const int gap = columns > 1 ? section.columnGap : 0;
 		const int columnWidth = std::max(1, (contentWidth - (columns - 1) * gap) / columns);
 		const int rows = (count + columns - 1) / columns;
-
 		const TextStyle &secondStyle = document.effectiveSecondaryStyle(section);
 		const TextStyle &thirdStyle = document.effectiveRowSubtitleStyle(section);
 		const TextStyle &fourthStyle = document.effectiveRowSecondarySubtitleStyle(section);
 
 		/*
-		 * An icon stands on the capitals of the line it leads: sized from their height and centered
-		 * on them, so a mark beside a name reads as part of the line rather than hanging off it.
+		 * An icon is sized off the type it sits beside -- `iconScale` capital-heights tall -- so it
+		 * keeps its proportion to the line at any size, and one number sets it for the whole list.
 		 */
 		const QFontMetricsF iconMetrics(makeFont(style));
-		const qreal capHeight = iconMetrics.capHeight() > 0.0 ? iconMetrics.capHeight()
-								      : iconMetrics.ascent() * 0.7;
+		const qreal capHeight = capHeightOf(iconMetrics);
 		const int iconHeight = std::max(1, qRound(capHeight * section.iconScale));
 
 		const auto indexAt = [&](int row, int column) {
@@ -2899,42 +2801,29 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		const auto cellX = [&](const Entry &entry, int column) {
 			return qRound(indentedX(section, entry, contentX + column * (columnWidth + gap)));
 		};
-		/* The icon an entry's logo is drawn as: the same file, at the height the text asks for. */
-		const auto iconRef = [&](const Entry &entry) {
-			LogoRef ref = entry.logo;
-			ref.maxHeight = iconHeight;
-			return ref;
-		};
 
-		/*
-		 * How tall the pictures in a row of cards are allowed to be: the tallest of them. Each
-		 * picture sits on the bottom of that band, so every caption across the row starts on the
-		 * same line however differently shaped the pictures above them are.
-		 */
-		const auto rowBand = [&](int row) {
-			if (!cards)
-				return 0;
-			int band = 0;
-			for (int column = 0; column < columns; ++column) {
-				const int index = indexAt(row, column);
-				if (index >= count)
-					continue;
-				const Entry &entry = section.entries.at(index);
-				const LogoArt art = logos.resolve(entry.logo);
-				band = std::max(band, logoDrawSize(art.poster, entry.logo, columnWidth).height());
+		/* One cell at `top`, and how tall it came out. `band` is the row's picture band; see below. */
+		const auto layoutCell = [&](const Entry &entry, int x, int top, int band) -> int {
+			switch (content) {
+			case SectionListContent::Text: {
+				const int height = layoutText(self, entry.text, style, x, top, columnWidth);
+				record(LayoutBox::Kind::Text, QRectF(x, top, columnWidth, height));
+				return height;
 			}
-			return band;
-		};
-
-		/*
-		 * One cell: laid out, and drawn when `draw` is set. A measuring call reports nothing and
-		 * paints no panel, so asking a cell's height ahead of drawing it changes nothing on screen.
-		 */
-		const auto layoutCell = [&](const Entry &entry, int x, int top, int band, bool draw) -> int {
-			LayoutNode *target = draw ? self : nullptr;
-			const SectionPanels *cellPanels = draw ? &panels : nullptr;
-
-			if (stacks) {
+			case SectionListContent::Pairs:
+				return layoutTitleSubtitle(self, section, style, secondStyle, entry.text,
+							   entry.secondaryText, x, top, columnWidth, record, &panels);
+			case SectionListContent::Logos: {
+				const LogoArt art = logos.resolve(entry.logo);
+				const QSize size = logoDrawSize(art.poster, entry.logo, columnWidth);
+				const QRect box(QPoint(x + qRound(alignOffset(style.align, columnWidth, size.width())),
+						       top),
+						size);
+				panels.paint(BackgroundSlot::Logo, QRectF(box));
+				recordLogo(art, entry.logo, box, style);
+				return size.height();
+			}
+			case SectionListContent::Stacks: {
 				/*
 				 * Up to four lines, each in its own style, `subtitleGap` apart. A blank line takes
 				 * no room and no gap, so a cue with no courtesy line is three lines tall and an
@@ -2944,76 +2833,63 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 								     &entry.secondarySubtitle};
 				const TextStyle *styles[kStackLines] = {&style, &secondStyle, &thirdStyle,
 									&fourthStyle};
-
 				qreal cursor = top;
 				bool any = false;
 				for (int line = 0; line < kStackLines; ++line) {
-					const QString &text = *texts[line];
-					if (text.isEmpty())
+					if (texts[line]->isEmpty())
 						continue;
-
 					if (any)
 						cursor += section.subtitleGap;
-
-					const BackgroundSlot slot = line == 0 ? BackgroundSlot::Title
-									      : BackgroundSlot::Subtitle;
-					if (cellPanels && cellPanels->wants(slot)) {
-						const int measured = layoutText(kMeasure, text, *styles[line], x,
-										cursor, columnWidth);
-						if (measured > 0)
-							cellPanels->paint(slot,
-									  QRectF(x, cursor, columnWidth, measured));
-					}
-
+					const size_t at = self ? self->children.size() : 0;
 					const int height =
-						layoutText(target, text, *styles[line], x, cursor, columnWidth);
-					if (draw)
-						record(LayoutBox::Kind::Text, QRectF(x, cursor, columnWidth, height));
+						layoutText(self, *texts[line], *styles[line], x, cursor, columnWidth);
+					if (height > 0)
+						slipUnder(at,
+							  line == 0 ? BackgroundSlot::Title : BackgroundSlot::Subtitle,
+							  QRectF(x, cursor, columnWidth, height));
+					record(LayoutBox::Kind::Text, QRectF(x, cursor, columnWidth, height));
 					cursor += height;
 					any = true;
 				}
 				return qCeil(cursor - top);
 			}
-
-			if (cards) {
+			case SectionListContent::Cards: {
+				/*
+				 * A picture over a pair. The pictures of a row share a band as tall as the tallest
+				 * of them and sit on its bottom edge, so a row of headshots cropped to different
+				 * shapes still has its names on one line.
+				 */
 				const LogoArt art = logos.resolve(entry.logo);
 				const QSize size = logoDrawSize(art.poster, entry.logo, columnWidth);
 				const int logoX = x + qRound(alignOffset(style.align, columnWidth, size.width()));
 				const QRect box(QPoint(logoX, top + band - size.height()), size);
+				panels.paint(BackgroundSlot::Logo, QRectF(box));
+				recordLogo(art, entry.logo, box, style);
 
-				if (draw) {
-					panels.paint(BackgroundSlot::Logo, QRectF(box));
-					recordLogo(art, entry.logo, box, style);
-				}
-
-				/* The pair under the picture, through the same stack a title/subtitle list uses. */
-				const bool hasText = !entry.text.isEmpty() || !entry.secondaryText.isEmpty();
-				if (!hasText)
+				if (entry.text.isEmpty() && entry.secondaryText.isEmpty())
 					return band;
-
 				const int textTop = top + band + (band > 0 ? section.logoGap : 0);
-				const int textHeight = draw ? layoutTitleSubtitle(self, section, style, secondStyle,
-										  entry.text, entry.secondaryText, x,
-										  textTop, columnWidth, record, &panels)
-							    : layoutTitleSubtitle(kMeasure, section, style, secondStyle,
-										  entry.text, entry.secondaryText, x,
-										  textTop, columnWidth, kIgnoreBoxes);
-				return textTop - top + textHeight;
+				return textTop - top +
+				       layoutTitleSubtitle(self, section, style, secondStyle, entry.text,
+							   entry.secondaryText, x, textTop, columnWidth, record,
+							   &panels);
+			}
+			case SectionListContent::Icons:
+				break;
 			}
 
 			/* An icon list's cell: the mark and the line, measured together and aligned as one. */
 			const bool hasIcon = !entry.logo.isEmpty();
-			const LogoRef ref = iconRef(entry);
+			LogoRef ref = entry.logo;
+			ref.maxHeight = iconHeight;
 			const LogoArt art = hasIcon ? logos.resolve(ref) : LogoArt();
 			const QSize iconSize = hasIcon ? logoDrawSize(art.poster, ref, std::max(1, columnWidth / 2))
 						       : QSize();
 			const int spacing = hasIcon && !entry.text.isEmpty() ? section.logoGap : 0;
-
 			const qreal textRoom = std::max(1.0, qreal(columnWidth - iconSize.width() - spacing));
 			const qreal textWidth = std::min(textRoom, naturalTextWidth(entry.text, style));
 			const qreal groupWidth = iconSize.width() + spacing + textWidth;
 			const qreal groupX = x + alignOffset(style.align, columnWidth, groupWidth);
-
 			const bool iconLeft = section.logoSide == LogoSide::Left;
 			const qreal iconX = iconLeft ? groupX : groupX + textWidth + spacing;
 			const qreal textX = iconLeft ? groupX + iconSize.width() + spacing : groupX;
@@ -3021,207 +2897,67 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 			/* The middle of the capitals on the first line, which is where the icon is centered. */
 			const qreal ascent = entry.text.isEmpty() ? iconMetrics.ascent()
 								  : firstBaseline(entry.text, style, textWidth);
-			const qreal iconCenter = ascent - capHeight / 2.0;
-			const qreal iconTop = iconCenter - iconSize.height() / 2.0;
+			const qreal iconTop = ascent - capHeight / 2.0 - iconSize.height() / 2.0;
 			/* An icon taller than the line pushes the line down rather than poking above the row. */
 			const qreal shift = std::max(0.0, -iconTop);
 
-			int textHeight = 0;
-			if (!entry.text.isEmpty()) {
-				textHeight = layoutText(target, entry.text, style, textX, top + shift, textWidth);
-				if (draw)
-					record(LayoutBox::Kind::Text,
-					       QRectF(textX, top + shift, textWidth, textHeight));
-			}
-
+			const int textHeight = layoutText(self, entry.text, style, textX, top + shift, textWidth);
+			record(LayoutBox::Kind::Text, QRectF(textX, top + shift, textWidth, textHeight));
 			int height = qCeil(shift) + textHeight;
 			if (hasIcon) {
 				const QRect box(QPoint(qRound(iconX), top + qRound(iconTop + shift)), iconSize);
-				if (draw) {
-					panels.paint(BackgroundSlot::Logo, QRectF(box));
-					recordLogo(art, ref, box, style);
-				}
+				panels.paint(BackgroundSlot::Logo, QRectF(box));
+				recordLogo(art, ref, box, style);
 				height = std::max(height, box.bottom() + 1 - top);
 			}
 			return height;
 		};
 
-		const auto measureRow = [&](int row, int top) {
-			const int band = rowBand(row);
-			int measured = 0;
+		for (int row = 0; row < rows; ++row) {
+			/* The cells of this row that exist, and for cards the band their pictures share. */
+			QVector<QPair<const Entry *, int>> cells;
+			int band = 0;
 			for (int column = 0; column < columns; ++column) {
 				const int index = indexAt(row, column);
 				if (index >= count)
 					continue;
 				const Entry &entry = section.entries.at(index);
-				measured =
-					std::max(measured, layoutCell(entry, cellX(entry, column), top, band, false));
-			}
-			return measured;
-		};
-
-		for (int row = 0; row < rows; ++row) {
-
-			/* A cell's panel is the height of its row, as in every other grid; see the Multi-Lists below. */
-			bool rowPaneled = false;
-			for (int column = 0; column < columns && !rowPaneled; ++column) {
-				const int index = indexAt(row, column);
-				if (index < count && panels.wants(panels.entrySlot(index)))
-					rowPaneled = true;
-			}
-			if (rowPaneled) {
-				const int measured = measureRow(row, y);
-				for (int column = 0; column < columns; ++column) {
-					const int index = indexAt(row, column);
-					if (index >= count)
-						continue;
-					const Entry &entry = section.entries.at(index);
-					const qreal panelX = columns > 1 ? cellX(entry, column)
-									 : indentedX(section, entry, contentX);
-					panels.paint(panels.entrySlot(index),
-						     QRectF(panelX, y, columns > 1 ? columnWidth : contentWidth,
-							    measured));
+				cells.append({&entry, column});
+				if (content == SectionListContent::Cards) {
+					const LogoArt art = logos.resolve(entry.logo);
+					band = std::max(band,
+							logoDrawSize(art.poster, entry.logo, columnWidth).height());
 				}
 			}
 
-			const int band = rowBand(row);
+			const size_t first = self ? self->children.size() : 0;
 			int rowHeight = 0;
-			for (int column = 0; column < columns; ++column) {
-				const int index = indexAt(row, column);
-				if (index >= count)
-					continue;
-				const Entry &entry = section.entries.at(index);
-				rowHeight = std::max(rowHeight, layoutCell(entry, cellX(entry, column), y, band, true));
-			}
-
-			y += rowHeight + section.entryGap;
-		}
-
-		y -= section.entryGap;
-		break;
-	}
-
-	case SectionType::MultiTextList:
-	case SectionType::MultiTitleSubtitleList:
-	case SectionType::MultiLogoList: {
-		const int columns = std::max(1, section.columns);
-		const int count = section.entries.size();
-		if (count == 0)
-			break;
-
-		const int columnWidth = std::max(1, (contentWidth - (columns - 1) * section.columnGap) / columns);
-		const int rows = (count + columns - 1) / columns;
-		const bool logoMode = section.type() == SectionType::MultiLogoList;
-		const bool subtitleMode = section.shape.usesSubtitles();
-		const TextStyle &subtitleStyle = document.effectiveSecondaryStyle(section);
-
-		/*
-		 * Across-fill walks the row before wrapping; the default down-fill completes each column
-		 * before moving right, which is what reads naturally in a long alphabetized list.
-		 */
-		const auto indexAt = [&](int row, int column) {
-			return gridIndex(section, row, column, rows, columns, count);
-		};
-
-		const auto cellX = [&](const Entry &entry, int column) {
-			return qRound(indentedX(section, entry, contentX + column * (columnWidth + section.columnGap)));
-		};
-
-		/* What one cell comes to, drawing nothing. Only a paneled row ever asks. */
-		const auto measureCell = [&](const Entry &entry, int x, int top) {
-			if (logoMode) {
-				const LogoArt art = logos.resolve(entry.logo);
-				return logoDrawSize(art.poster, entry.logo, columnWidth).height();
-			}
-			if (subtitleMode) {
-				return layoutTitleSubtitle(kMeasure, section, style, subtitleStyle, entry.text,
-							   entry.secondaryText, x, top, columnWidth, kIgnoreBoxes);
-			}
-			return layoutText(kMeasure, entry.text, style, x, top, columnWidth);
-		};
-
-		for (int row = 0; row < rows; ++row) {
-			int rowHeight = 0;
+			for (const auto &[entry, column] : std::as_const(cells))
+				rowHeight = std::max(rowHeight, layoutCell(*entry, cellX(*entry, column), y, band));
 
 			/*
-			 * A cell's panel is the height of its *row* rather than of its own content, so the
-			 * cards across a row line up instead of stepping with whichever name happened to
-			 * wrap. That means the row has to be measured before any of it is drawn -- but only
-			 * when something in it will actually paint, which is what keeps an unpaneled grid
-			 * laying its text out exactly once.
+			 * The entries' own panels, under the row and as tall as it: each over its cell, or over
+			 * the section's whole width where there is only the one column.
 			 */
-			bool rowPaneled = false;
-			for (int column = 0; column < columns && !rowPaneled; ++column) {
-				const int index = indexAt(row, column);
-				if (index < count && panels.wants(panels.entrySlot(index)))
-					rowPaneled = true;
-			}
-
-			if (rowPaneled) {
-				int measured = 0;
-				for (int column = 0; column < columns; ++column) {
-					const int index = indexAt(row, column);
-					if (index >= count)
-						continue;
-
-					const Entry &entry = section.entries.at(index);
-					measured = std::max(measured, measureCell(entry, cellX(entry, column), y));
-				}
-
-				for (int column = 0; column < columns; ++column) {
-					const int index = indexAt(row, column);
-					if (index >= count)
-						continue;
-
-					const Entry &entry = section.entries.at(index);
-					panels.paint(panels.entrySlot(index),
-						     QRectF(cellX(entry, column), y, columnWidth, measured));
-				}
-			}
-
-			for (int column = 0; column < columns; ++column) {
-				const int index = indexAt(row, column);
-				if (index >= count)
-					continue;
-
-				const Entry &entry = section.entries.at(index);
-				const int x = cellX(entry, column);
-
-				if (logoMode) {
-					const LogoArt art = logos.resolve(entry.logo);
-					const QSize size = logoDrawSize(art.poster, entry.logo, columnWidth);
-					const int logoX =
-						x + qRound(alignOffset(style.align, columnWidth, size.width()));
-					const QRect box(QPoint(logoX, y), size);
-					panels.paint(BackgroundSlot::Logo, QRectF(box));
-					recordLogo(art, entry.logo, box, style);
-					rowHeight = std::max(rowHeight, size.height());
-				} else if (subtitleMode) {
-					/*
-					 * A row is as tall as the tallest pair in it, so a wrapped title
-					 * in one column pushes the next row down rather than overlapping
-					 * the entry beneath it.
-					 */
-					const int height = layoutTitleSubtitle(self, section, style, subtitleStyle,
-									       entry.text, entry.secondaryText, x, y,
-									       columnWidth, record, &panels);
-					rowHeight = std::max(rowHeight, height);
-				} else {
-					const int height = layoutText(self, entry.text, style, x, y, columnWidth);
-					record(LayoutBox::Kind::Text, QRectF(x, y, columnWidth, height));
-					rowHeight = std::max(rowHeight, height);
-				}
+			size_t under = first;
+			for (const auto &[entry, column] : std::as_const(cells)) {
+				if (!self || rowHeight <= 0)
+					break;
+				const qreal panelX = columns > 1 ? cellX(*entry, column)
+								 : indentedX(section, *entry, contentX);
+				const size_t before = self->children.size();
+				slipUnder(under, panels.entrySlot(indexAt(row, column)),
+					  QRectF(panelX, y, columns > 1 ? columnWidth : contentWidth, rowHeight));
+				under += self->children.size() - before;
 			}
 
 			y += rowHeight + section.entryGap;
 		}
-
 		y -= section.entryGap;
 		break;
 	}
 	}
 
-	/* A section never collapses below its own padding, even with nothing in it. */
 	y = std::max(y, contentTop);
 
 	const int height = (y - top) + section.paddingBottom;
@@ -3389,7 +3125,7 @@ void flatten(const LayoutNode &node, RollLayout *layout, bool boxes, QPointF off
 		layout->animatedLogos.append(placement);
 	}
 
-	if (node.section && !node.block && node.section->type() == SectionType::Action) {
+	if (node.section && !node.block && node.section->shape.kind == SectionKind::Action) {
 		ActionCuePlacement cue;
 		cue.top = qRound(rect.top() - origin);
 		cue.block = block;
@@ -3888,7 +3624,7 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 
 	/* What a roll played as pages is cut from: every section's extent, and where the breaks are. */
 	for (const PlacedSection &entry : placed) {
-		if (entry.section->type() == SectionType::PageBreak)
+		if (entry.section->shape.kind == SectionKind::PageBreak)
 			layout->spans.append(RollSpan{entry.top, 0, true});
 		else if (entry.height > 0)
 			layout->spans.append(RollSpan{entry.top, entry.height, false});
@@ -3963,8 +3699,7 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		 * Action section draws nothing anywhere, and a picture of nothing is still a picture to
 		 * rasterize, cache and upload.
 		 */
-		if (entry.section->type() == SectionType::StickyBlock || entry.section->type() == SectionType::Action ||
-		    entry.section->type() == SectionType::PageBreak)
+		if (entry.section->shape.kind == SectionKind::Sticky || entry.section->shape.isMarker())
 			continue;
 
 		const int margin = pictureMargin(document, *entry.section);
@@ -3991,7 +3726,7 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		 * block is part of the block's picture and arrives with the block.
 		 */
 		const Divider &figure = entry.section->divider;
-		if (entry.section->type() == SectionType::SectionDivider && figure.reveal != DividerReveal::None) {
+		if (entry.section->shape.kind == SectionKind::Divider && figure.reveal != DividerReveal::None) {
 			for (const LayoutNode &box : layer.node->children) {
 				if (box.box != static_cast<int>(LayoutBox::Kind::Divider))
 					continue;
