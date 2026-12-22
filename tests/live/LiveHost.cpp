@@ -39,6 +39,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <graphics/graphics.h>
 
 #include <QApplication>
+#include <QDir>
+#include <QFile>
 #include <QImage>
 #include <QThread>
 
@@ -818,6 +820,58 @@ int main(int argc, char **argv)
 		check(brightestEarly > 0 && brightestEarly < 200, "the card comes up dim, part-way through its fade");
 		check(brightestLate >= 250, "and reaches full strength once it is up");
 		check(std::isinf(stateOf(fading).duration), "a card that holds forever leaves the roll with no end");
+	}
+
+	std::printf("\n-- a list bound to a file\n");
+	{
+		/* The file changes after the roll is made; starting the roll is what reads it again. */
+		const QString path = QDir::temp().filePath(QStringLiteral("closing-time-live-list.csv"));
+		const auto write = [&](const char *rows) {
+			QFile file(path);
+			file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+			file.write(rows);
+		};
+		write("Ada\nGrace\n");
+
+		Document bound;
+		bound.width = W;
+		bound.height = H;
+		bound.startOnShow = false;
+		Section list = Section::makeDefault(SectionType::TextList);
+		list.entries = {Entry{QStringLiteral("Stale")}};
+		list.binding.source = path;
+		list.binding.live = true;
+		bound.sections.append(list);
+		OBSDataAutoRelease boundSettings = obs_data_create();
+		bound.save(boundSettings);
+		OBSSourceAutoRelease roll = obs_source_create_private("closing_time_credits", "bound", boundSettings);
+
+		const auto names = [&] {
+			OBSDataAutoRelease now = obs_source_get_settings(roll);
+			Document read;
+			read.load(now);
+			QStringList out;
+			for (const Entry &entry : read.sections.at(0).entries)
+				out.append(entry.text);
+			return out.join(QLatin1Char('|'));
+		};
+		sleepMs(100);
+		check(names() == QStringLiteral("Stale"), "a bound list draws the rows it holds until it is read");
+
+		callProc(roll, "start");
+		for (int i = 0; i < 100 && names() == QStringLiteral("Stale"); ++i)
+			sleepMs(20);
+		check(names() == QStringLiteral("Ada|Grace"),
+		      "starting the roll reads its source and takes the new rows");
+
+		QFile::remove(path);
+		callProc(roll, "restart");
+		sleepMs(300);
+		check(names() == QStringLiteral("Ada|Grace"), "and a source that has gone away leaves the rows alone");
+		const auto missed = std::erase_if(warnings, [](const std::string &w) {
+			return w.find("could not read the list") != std::string::npos;
+		});
+		check(missed == 1, "saying so once in the log");
 	}
 
 	std::printf("\n-- warnings\n");

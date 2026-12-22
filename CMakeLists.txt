@@ -123,6 +123,8 @@ target_sources(
     src/source/RollControl.cpp
     src/source/RollControl.hpp
     src/third-party/obs-websocket-api.h
+    src/util/ListSource.cpp
+    src/util/ListSource.hpp
     src/ui/ActionListEditor.cpp
     src/ui/ActionListEditor.hpp
     src/ui/AddSectionGallery.cpp

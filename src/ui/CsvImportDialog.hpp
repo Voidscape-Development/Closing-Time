@@ -41,13 +41,6 @@ namespace closingtime {
  * a Bridged section offers a left and a right column while a logo list offers a path and a
  * height.
  */
-/*
- * Reads a delimited table from a file or from an http(s) address. A Google Sheets link is read
- * through the sheet's CSV export, so the link from the address bar works as it is for a sheet
- * anyone with the link can view. A null delimiter is guessed from the text.
- */
-bool readImportSource(const QString &source, QChar delimiter, CsvTable *table, QString *error);
-
 class CsvImportDialog : public QDialog {
 	Q_OBJECT
 
@@ -60,14 +53,8 @@ public:
 	explicit CsvImportDialog(SectionType targetType, bool rowSubtitles = false, QWidget *parent = nullptr,
 				 const QStringList &tableHeaders = {});
 
-	/* Where the rows came from and how each column was read: what a later re-sync is given. */
-	QString source() const;
-	QStringList mappingIds() const;
-	bool hasHeader() const;
-
-	/* The entries a table makes, each column read as the field `mapping` names for it. */
-	static QVector<Entry> entriesFrom(const CsvTable &table, const QStringList &mapping, bool header,
-					  bool skipEmpty = true);
+	/* Where the rows came from and how each column was read: what the section is then bound to. */
+	ListBinding binding() const;
 
 	/* Valid once the dialog has been accepted. */
 	QVector<Entry> entries() const { return imported; }
@@ -87,6 +74,7 @@ private:
 	void rebuildMappingPanel();
 	/* Re-labels the mapping rows in place, so toggling the header row keeps the mapping. */
 	void updateMappingNames();
+	QStringList mappingIds() const;
 	void accept() override;
 
 	QVector<Field> availableFields() const;

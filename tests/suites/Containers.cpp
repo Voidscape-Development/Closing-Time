@@ -333,13 +333,82 @@ CT_SUITE(list_options, "Sorting, leaving out repeats, balancing and conditions")
 	list.balanceColumns = true;
 	list.condition = SectionCondition::VariableEmpty;
 	list.conditionVariable = QStringLiteral("x");
-	list.importSource = QStringLiteral("https://example.com/list.csv");
-	list.importMapping = {QStringLiteral("1"), QStringLiteral("0")};
-	list.importHeader = true;
+	list.binding = {QStringLiteral("https://example.com/list.csv"),
+			{QStringLiteral("1"), QStringLiteral("0")},
+			true,
+			true};
 	list.save(data);
 	Section loaded;
 	loaded.load(data);
-	check(loaded == list, "the list options, the condition and the import source are saved");
+	check(loaded == list, "the list options, the condition and the list's binding are saved");
+}
+
+CT_SUITE(list_bindings, "A list is bound to where its rows come from")
+{
+	const CsvTable table = {{QStringLiteral("Name"), QStringLiteral("Role"), QStringLiteral("Skip")},
+				{QStringLiteral(" Ada "), QStringLiteral("Director"), QStringLiteral("x")},
+				{QString(), QString(), QString()},
+				{QStringLiteral("Grace"), QStringLiteral("Editor"), QStringLiteral("y")}};
+
+	/* Columns are read as the fields the mapping names: here the second is the text and the first the secondary. */
+	ListBinding binding{QStringLiteral("crew.csv"),
+			    {QStringLiteral("2"), QStringLiteral("1"), QStringLiteral("0")},
+			    true};
+	const QVector<Entry> entries = binding.read(table);
+	checkEq(static_cast<int>(entries.size()), 2, "the header row and an empty row make no entry");
+	checkEq(entries.at(0).text + QLatin1Char('|') + entries.at(0).secondaryText, QStringLiteral("Director|Ada"),
+		"each column lands in the field it is mapped to, trimmed");
+
+	/* With no mapping the columns are the entry's cells in order, which is all a feed needs. */
+	const QVector<Entry> plain = ListBinding{QStringLiteral("feed:crew")}.read(table);
+	checkEq(plain.at(1).text + QLatin1Char('|') + plain.at(1).secondaryText, QStringLiteral("Ada|Director"),
+		"an unmapped source fills an entry's texts in order");
+	checkEq(ListBinding{QStringLiteral(" Feed: Donors ")}.feed(), QStringLiteral("Donors"),
+		"a feed is named after its scheme");
+	check(binding.feed().isEmpty(), "and a file is not one");
+
+	/* A roll's bound lists are filled wherever they sit, and only the ones the rows are for. */
+	Section crew = Section::makeDefault(SectionType::TitleSubtitleList);
+	crew.entries.clear();
+	crew.binding = binding;
+	Section donors = Section::makeDefault(SectionType::TextList);
+	donors.entries = {Entry{QStringLiteral("Earlier")}};
+	donors.binding.source = QStringLiteral("feed:donors");
+	Section unbound = Section::makeDefault(SectionType::TextList);
+	const QVector<Entry> typed = unbound.entries;
+	Section group = Section::makeDefault(SectionType::Group);
+	group.children = {donors};
+	Document document = documentWith(crew);
+	document.sections += {group, unbound};
+
+	checkEq(document.listSources(false).join(QLatin1Char('|')), QStringLiteral("crew.csv"),
+		"the sources to go and read are the bound lists that are not feeds");
+	check(document.listSources(true).isEmpty(), "and at a start, only those asked to be read then");
+
+	check(document.fillLists([&](const ListBinding &b) { return b.feed().isEmpty() ? &table : nullptr; }),
+	      "rows for a source fill the list bound to it");
+	checkEq(static_cast<int>(document.sections.at(0).entries.size()), 2, "through its own mapping");
+	check(!document.fillLists([&](const ListBinding &b) { return b.feed().isEmpty() ? &table : nullptr; }),
+	      "and the same rows again change nothing");
+
+	const CsvTable pushed = {{QStringLiteral("New donor")}};
+	const auto toDonors = [&](const ListBinding &b) {
+		return b.feed() == QStringLiteral("donors") ? &pushed : nullptr;
+	};
+	check(document.fillLists(toDonors, true), "rows pushed to a feed reach a list inside a container");
+	checkEq(static_cast<int>(document.sections.at(1).children.at(0).entries.size()), 2, "added to what it held");
+	document.fillLists(toDonors);
+	checkEq(static_cast<int>(document.sections.at(1).children.at(0).entries.size()), 1, "or in place of it");
+	check(document.sections.at(2).entries == typed, "and a list bound to nothing keeps what was typed");
+
+	/* New rows are the only difference a roll may carry on through, so they can be told from an edit. */
+	Document earlier = document;
+	earlier.sections[0].entries.clear();
+	earlier.sections[2].entries.clear();
+	earlier.takeBoundRows(document);
+	check(earlier.sections.at(0).entries == document.sections.at(0).entries,
+	      "a bound list's rows are taken from the roll that has them");
+	check(earlier.sections.at(2).entries.isEmpty(), "and a typed list's are not");
 }
 
 CT_SUITE(balanced_grid_fill, "A balanced grid shares its rows out evenly")

@@ -1527,8 +1527,7 @@ const QVector<Field<Section>> &sectionFields()
 		}),
 		value("dedupe_entries", &S::dedupeEntries).when([](const S &s) { return s.shape.usesEntries(); }),
 		value("balance_columns", &S::balanceColumns).when([](const S &s) { return s.shape.usesColumns(); }),
-		value("import_source", &S::importSource),
-		value("import_header", &S::importHeader),
+		object("binding", &S::binding),
 		choice("cell_align", &S::cellAlign, stickyAnchorId, stickyAnchorFromId, 3).when([](const S &s) {
 			return is(s, SectionKind::Row);
 		}),
@@ -1666,7 +1665,6 @@ void Section::save(obs_data_t *data) const
 		obs_data_set_obj(data, "divider", dividerData);
 	}
 
-	saveStrings(data, "import_mapping", importMapping);
 	if (!tableColumns.isEmpty()) {
 		OBSDataArrayAutoRelease array = obs_data_array_create();
 		for (const TableColumn &column : tableColumns) {
@@ -1731,7 +1729,6 @@ void Section::load(obs_data_t *data)
 			divider = Divider::fromLegacy(data);
 	}
 
-	importMapping = loadStrings(data, "import_mapping");
 	tableColumns.clear();
 	loadArray(data, "table_columns", [&](obs_data_t *item) {
 		if (tableColumns.size() < kMaxTableColumns)
@@ -2381,6 +2378,124 @@ void arrangeEntries(Section &section)
 }
 
 } // namespace
+
+QString ListBinding::feed() const
+{
+	static const QString scheme = QStringLiteral("feed:");
+	const QString name = source.trimmed();
+	return name.startsWith(scheme, Qt::CaseInsensitive) ? name.mid(scheme.size()).trimmed() : QString();
+}
+
+QVector<Entry> ListBinding::read(const CsvTable &table, bool skipEmpty) const
+{
+	enum { None, Text, LastText = 4, LogoPath, LogoHeight, Cell };
+
+	QVector<Entry> entries;
+	for (int row = header && !table.isEmpty() ? 1 : 0; row < table.size(); ++row) {
+		const QStringList &cells = table.at(row);
+
+		Entry entry;
+		bool hasContent = false;
+		for (int column = 0; column < cells.size(); ++column) {
+			if (!mapping.isEmpty() && column >= mapping.size())
+				break;
+			const int field = mapping.isEmpty() ? Text + column : mapping.at(column).toInt();
+			const QString value = cells.at(column).trimmed();
+			if (field <= None)
+				continue;
+
+			/* The four texts are a row's first four cells, whatever the list calls them. */
+			if (mapping.isEmpty() || field <= LastText)
+				entry.setCell(field - Text, value);
+			else if (field == LogoPath)
+				entry.logo.path = value;
+			else if (field >= Cell)
+				entry.setCell(field - Cell, value);
+			else if (const int height = value.toInt(); height > 0)
+				entry.logo.maxHeight = height;
+
+			hasContent = hasContent || !value.isEmpty();
+		}
+
+		if (!skipEmpty || hasContent)
+			entries.append(entry);
+	}
+	return entries;
+}
+
+void ListBinding::save(obs_data_t *data) const
+{
+	putValue(data, "source", source);
+	putValue(data, "header", header);
+	putValue(data, "live", live);
+	saveStrings(data, "mapping", mapping);
+}
+
+void ListBinding::load(obs_data_t *data)
+{
+	getValue(data, "source", source);
+	getValue(data, "header", header);
+	getValue(data, "live", live);
+	mapping = loadStrings(data, "mapping");
+}
+
+namespace {
+
+/* Every section of the roll, containers and what they hold alike. */
+template<typename Sections, typename Visit> void eachSection(Sections &sections, const Visit &visit)
+{
+	for (auto &section : sections) {
+		visit(section);
+		eachSection(section.children, visit);
+	}
+}
+
+template<typename Mine, typename Theirs> void takeRows(Mine &mine, const Theirs &theirs)
+{
+	if (std::size(mine) != std::size(theirs))
+		return;
+	auto other = std::begin(theirs);
+	for (Section &section : mine) {
+		if (section.binding.isBound() && section.binding == other->binding)
+			section.entries = other->entries;
+		takeRows(section.children, other->children);
+		++other;
+	}
+}
+
+} // namespace
+
+bool Document::fillLists(const std::function<const CsvTable *(const ListBinding &)> &rows, bool append)
+{
+	bool changed = false;
+	eachSection(sections, [&](Section &section) {
+		const CsvTable *table = section.binding.isBound() ? rows(section.binding) : nullptr;
+		if (!table)
+			return;
+		const QVector<Entry> entries =
+			(append ? section.entries : QVector<Entry>()) + section.binding.read(*table);
+		changed = changed || entries != section.entries;
+		section.entries = entries;
+	});
+	return changed;
+}
+
+void Document::takeBoundRows(const Document &from)
+{
+	takeRows(sections, from.sections);
+}
+
+QStringList Document::listSources(bool liveOnly) const
+{
+	QStringList sources;
+	eachSection(sections, [&](const Section &section) {
+		const ListBinding &binding = section.binding;
+		if (binding.isBound() && binding.feed().isEmpty() && (binding.live || !liveOnly) &&
+		    !sources.contains(binding.source))
+			sources.append(binding.source);
+	});
+	return sources;
+}
 
 Document Document::resolved() const
 {

@@ -95,6 +95,7 @@ void obs_module_unload(void)
 {
 	/* Joins the rasterization thread before this module's code is unmapped. */
 	closingtime::stopRenderThread();
+	closingtime::finishListReads();
 
 	obs_log(LOG_INFO, "Closing Time unloaded");
 }

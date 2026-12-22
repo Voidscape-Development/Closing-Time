@@ -33,6 +33,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "model/BridgeArt.hpp"
 #include "model/DividerArt.hpp"
 #include "model/EndingAction.hpp"
+#include "util/CsvParser.hpp"
 #include "model/FontBundle.hpp"
 #include "model/Gradient.hpp"
 #include "model/Schema.hpp"
@@ -1219,6 +1220,36 @@ const QVector<QrLook> &qrLooks();
 const QrLook *matchingQrLook(const QrDesign &design);
 void applyQrLook(QrDesign &design, const QrLook &look);
 
+/*
+ * Where a list's rows come from and how they are read: a delimited file, an http(s) address (a
+ * Google Sheets link included), or -- as `feed:name` -- rows pushed to the roll over obs-websocket.
+ * A bound section's entries are the last rows its source gave, kept in the roll so that it draws
+ * the same with the source out of reach; reading the source again replaces them.
+ */
+struct ListBinding {
+	QString source;
+	/*
+	 * The field each column is read as, by number: 0 none, 1-4 the entry's four texts, 5 its
+	 * logo's path, 6 its logo's height, 7 and up a table's columns from its first. With no
+	 * mapping at all, the columns are the entry's cells in order.
+	 */
+	QStringList mapping;
+	bool header = false;
+	/* Read again each time the roll starts. A feed is live by nature and has no use for this. */
+	bool live = false;
+
+	bool isBound() const { return !source.trimmed().isEmpty(); }
+	/* The name rows are pushed under, or nothing for a source that is read. */
+	QString feed() const;
+
+	QVector<Entry> read(const CsvTable &table, bool skipEmpty = true) const;
+
+	void save(obs_data_t *data) const;
+	void load(obs_data_t *data);
+
+	bool operator==(const ListBinding &other) const = default;
+};
+
 struct Section {
 	/* What it is made of; see SectionShape. `type()` is the name for it. */
 	SectionShape shape;
@@ -1375,10 +1406,8 @@ struct Section {
 	bool dedupeEntries = false;
 	bool balanceColumns = false;
 
-	/* Where the list was imported from -- a file or a link -- and how, so it can be read again. */
-	QString importSource;
-	QStringList importMapping;
-	bool importHeader = false;
+	/* Where the entries come from, for a list that is kept in step with something outside the roll. */
+	ListBinding binding;
 
 	/* Multi-list sections only. A Row and a Table hold their cells `columnGap` apart too. */
 	int columns = 2;
@@ -1816,6 +1845,16 @@ struct Document {
 
 	/* The value `{name}` stands for, or a null string when nothing carries that name. */
 	QString variableValue(const QString &name) const;
+	/*
+	 * Gives each bound list the rows `rows` has for it -- null for a list it has nothing for --
+	 * replacing its entries or, with `append`, adding to them. Returns true when any list changed.
+	 */
+	bool fillLists(const std::function<const CsvTable *(const ListBinding &)> &rows, bool append = false);
+	/* Takes the rows of `from`'s bound lists, wherever the two rolls have the same list in the same place. */
+	void takeBoundRows(const Document &from);
+	/* The sources that are read rather than pushed, each once; `liveOnly` for those read at every start. */
+	QStringList listSources(bool liveOnly) const;
+
 	/* Sets or adds one of the roll's own variables. Returns true when it changed anything. */
 	bool setVariable(const QString &name, const QString &value);
 	/*

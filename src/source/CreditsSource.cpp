@@ -912,10 +912,20 @@ void armRollLocked(CreditsSourceData *data, double startDelay)
 	data->phase = startDelay > 0.0 ? Phase::Delaying : Phase::Running;
 }
 
+/*
+ * A roll started from the top, by whatever asked for it. Lists that follow a file or a sheet are read
+ * again for each showing; see refreshLists. Callers must hold stateMutex.
+ */
+void startRollLocked(CreditsSourceData *data)
+{
+	refreshLists(data->source, data->document.listSources(true));
+	armRollLocked(data, data->startDelay);
+}
+
 void armRoll(CreditsSourceData *data)
 {
 	std::lock_guard<std::mutex> lock(data->stateMutex);
-	armRollLocked(data, data->startDelay);
+	startRollLocked(data);
 }
 
 void resetRoll(CreditsSourceData *data)
@@ -1224,14 +1234,16 @@ void update(void *raw, obs_data_t *settings)
 	const bool contentChanged = !(content == data->renderedFrom);
 
 	/*
-	 * A variable set from outside -- a name over obs-websocket, mid-roll -- changes what is drawn
-	 * and nothing else: the roll is laid out again under the frame and carries on from where it is.
+	 * What reaches the roll from outside -- a variable set over obs-websocket, new rows for a bound
+	 * list -- changes what is drawn and nothing else: the roll is laid out again under the frame and
+	 * carries on from where it is.
 	 */
 	bool restart = false;
 	if (contentChanged) {
-		Document sameVariables = data->renderedFrom;
-		sameVariables.variables = content.variables;
-		restart = !(content == sameVariables);
+		Document sameData = data->renderedFrom;
+		sameData.variables = content.variables;
+		sameData.takeBoundRows(content);
+		restart = !(content == sameData);
 	}
 	if (contentChanged) {
 		data->renderedFrom = std::move(content);
@@ -1291,7 +1303,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 			auto *self = static_cast<CreditsSourceData *>(param);
 			std::lock_guard<std::mutex> lock(self->stateMutex);
 			if (self->phase == Phase::Idle || self->finished)
-				armRollLocked(self, self->startDelay);
+				startRollLocked(self);
 			else
 				self->paused = false;
 		},
@@ -1340,7 +1352,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 			auto *self = static_cast<CreditsSourceData *>(param);
 			std::unique_lock<std::mutex> lock(self->stateMutex);
 			if (self->phase == Phase::Idle || self->finished)
-				armRollLocked(self, self->startDelay);
+				startRollLocked(self);
 			else
 				self->paused = false;
 		},

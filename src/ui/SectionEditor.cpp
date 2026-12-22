@@ -63,6 +63,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "render/AnimatedLogo.hpp"
 #include "render/RollRenderer.hpp"
 #include "ui/CsvImportDialog.hpp"
+#include "util/ListSource.hpp"
 #include "ui/FontPickerDialog.hpp"
 #include "ui/ActionListEditor.hpp"
 #include "ui/DesignerWidgets.hpp"
@@ -1150,6 +1151,13 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 	dedupeEntries = new QCheckBox(moduleText("Designer.DedupeEntries"), this);
 	dedupeEntries->setToolTip(moduleText("Designer.DedupeEntries.Tip"));
 	addRow(QString(), dedupeEntries);
+	listSource = new QLineEdit(this);
+	listSource->setPlaceholderText(moduleText("Designer.ListSource.Placeholder"));
+	listSource->setToolTip(moduleText("Designer.ListSource.Tip"));
+	addRow(moduleText("Designer.ListSource"), listSource);
+	listLive = new QCheckBox(moduleText("Designer.ListLive"), this);
+	listLive->setToolTip(moduleText("Designer.ListLive.Tip"));
+	addRow(QString(), listLive);
 	balanceColumns = new QCheckBox(moduleText("Designer.BalanceColumns"), this);
 	balanceColumns->setToolTip(moduleText("Designer.BalanceColumns.Tip"));
 	addRow(QString(), balanceColumns);
@@ -1752,9 +1760,9 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 		connect(box, &QComboBox::currentIndexChanged, this, notify);
 	for (QComboBox *box : {entrySort, condition})
 		connect(box, &QComboBox::currentIndexChanged, this, revisitVisibility);
-	for (QCheckBox *box : {tableHeader, dedupeEntries, balanceColumns})
+	for (QCheckBox *box : {tableHeader, dedupeEntries, balanceColumns, listLive})
 		connect(box, &QCheckBox::toggled, this, notify);
-	for (QLineEdit *edit : {tableWidths, tableAligns, conditionVariable})
+	for (QLineEdit *edit : {tableWidths, tableAligns, conditionVariable, listSource})
 		connect(edit, &QLineEdit::editingFinished, this, notify);
 	/* The headings are the entry table's own columns, so it is laid out again around them. */
 	connect(tableHeaders, &QLineEdit::editingFinished, this, [this] {
@@ -2023,6 +2031,8 @@ void SectionEditor::setSection(const Section &source)
 	logoHeight->setValue(source.logo.maxHeight);
 	for (const BoundRow &row : boundRows())
 		showBound(row, source);
+	listSource->setText(source.binding.source);
+	listLive->setChecked(source.binding.live);
 	bridgeEdit->setText(source.bridge);
 	bridgeSvgPath->setText(source.bridgeSvg);
 	bridgeThickness->setValue(qRound(source.bridgeThickness));
@@ -2136,6 +2146,8 @@ Section SectionEditor::section() const
 	const LogoPlayback playback = currentLogoPlayback();
 	result.logo.playback = playback;
 	readBound(&result);
+	result.binding.source = listSource->text().trimmed();
+	result.binding.live = listLive->isChecked();
 	result.bridge = bridgeEdit->text();
 	result.bridgeSvg = bridgeSvgPath->text();
 	result.bridgeThickness = bridgeThickness->value();
@@ -2755,8 +2767,12 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	/* Nothing for a file picker to fill in when the entries are lines of text. */
 	setLogoButton->setVisible(hasEntries && hasLogos);
 	entryIconButton->setVisible(hasEntries && hasLogos);
-	resyncButton->setVisible(hasEntries && !current.importSource.isEmpty());
-	resyncButton->setToolTip(moduleText("Designer.Resync.Tip").arg(current.importSource));
+	/* A feed's rows are pushed to the roll, so there is nothing for the designer to go and read. */
+	const bool readable = !listSource->text().trimmed().isEmpty() && current.binding.feed().isEmpty();
+	setRowVisible(listSource, hasEntries);
+	setRowVisible(listLive, hasEntries && readable);
+	resyncButton->setVisible(hasEntries && readable);
+	resyncButton->setToolTip(moduleText("Designer.Resync.Tip").arg(listSource->text().trimmed()));
 
 	dividerEditor->setVisible(divider);
 
@@ -3206,12 +3222,12 @@ void SectionEditor::resyncImport()
 	Section updated = section();
 	CsvTable table;
 	QString error;
-	if (!readImportSource(updated.importSource, QChar(), &table, &error)) {
+	if (!readListSource(updated.binding.source, QChar(), &table, &error)) {
 		QMessageBox::warning(this, moduleText("Designer.Resync"),
-				     moduleText("Designer.Resync.Failed").arg(updated.importSource, error));
+				     moduleText("Designer.Resync.Failed").arg(updated.binding.source, error));
 		return;
 	}
-	updated.entries = CsvImportDialog::entriesFrom(table, updated.importMapping, updated.importHeader);
+	updated.entries = updated.binding.read(table);
 	setSection(updated);
 	emitChanged();
 }
@@ -3237,10 +3253,10 @@ void SectionEditor::importCsv()
 		updated.entries = imported;
 	else
 		updated.entries += imported;
-	/* Where it came from and how it was read, so Re-sync can read it again. */
-	updated.importSource = dialog.source();
-	updated.importMapping = dialog.mappingIds();
-	updated.importHeader = dialog.hasHeader();
+	/* Where it came from and how it was read: the list is bound to it from here on. */
+	const bool live = updated.binding.live;
+	updated.binding = dialog.binding();
+	updated.binding.live = live;
 
 	/* Round-tripping through setSection keeps the table and the model in step. */
 	setSection(updated);

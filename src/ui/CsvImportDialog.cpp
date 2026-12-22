@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "ui/CsvImportDialog.hpp"
 
+#include "util/ListSource.hpp"
+
 #include <obs-module.h>
 
 #include <QCheckBox>
@@ -25,21 +27,17 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
-#include <QEventLoop>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QTableWidget>
 #include <QUrl>
-#include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -70,61 +68,9 @@ const DelimiterOption kDelimiters[] = {
 
 } // namespace
 
-bool readImportSource(const QString &source, QChar delimiter, CsvTable *table, QString *error)
+ListBinding CsvImportDialog::binding() const
 {
-	QString text;
-	QUrl url(source.trimmed());
-	if (url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https")) {
-		/* A sheet's own address is a page about it; its rows are at the export address beside it. */
-		static const QRegularExpression sheet(QStringLiteral("^/spreadsheets/d/([^/]+)/(edit|view)?$"));
-		const QRegularExpressionMatch match = sheet.match(url.path());
-		if (url.host() == QLatin1String("docs.google.com") && match.hasMatch()) {
-			QString gid = QUrlQuery(url.fragment()).queryItemValue(QStringLiteral("gid"));
-			if (gid.isEmpty())
-				gid = QUrlQuery(url).queryItemValue(QStringLiteral("gid"));
-			url = QUrl(QStringLiteral("https://docs.google.com/spreadsheets/d/%1/export?format=csv%2")
-					   .arg(match.captured(1),
-						gid.isEmpty() ? QString() : QStringLiteral("&gid=") + gid));
-		}
-
-		QNetworkAccessManager manager;
-		QNetworkRequest request(url);
-		request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-				     QNetworkRequest::NoLessSafeRedirectPolicy);
-		request.setTransferTimeout(15000);
-		QNetworkReply *reply = manager.get(request);
-		QEventLoop loop;
-		QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-		loop.exec(QEventLoop::ExcludeUserInputEvents);
-		reply->deleteLater();
-		if (reply->error() != QNetworkReply::NoError) {
-			*error = reply->errorString();
-			return false;
-		}
-		text = QString::fromUtf8(reply->readAll());
-	} else {
-		QFile file(source);
-		if (!file.open(QIODevice::ReadOnly)) {
-			*error = file.errorString();
-			return false;
-		}
-		text = QString::fromUtf8(file.readAll());
-	}
-
-	if (text.startsWith(QChar(0xFEFF)))
-		text.remove(0, 1);
-	*table = parseCsv(text, delimiter.isNull() ? guessDelimiter(text.left(64 * 1024)) : delimiter);
-	return true;
-}
-
-QString CsvImportDialog::source() const
-{
-	return pathEdit->text().trimmed();
-}
-
-bool CsvImportDialog::hasHeader() const
-{
-	return headerBox->isChecked();
+	return ListBinding{pathEdit->text().trimmed(), mappingIds(), headerBox->isChecked(), false};
 }
 
 QStringList CsvImportDialog::mappingIds() const
@@ -380,7 +326,7 @@ void CsvImportDialog::reloadFile()
 	/* A file is read with the delimiter chosen here; an address has no Browse to have guessed it. */
 	const bool remote = path.startsWith(QLatin1String("http"), Qt::CaseInsensitive);
 	QString error;
-	if (!readImportSource(path, remote ? QChar() : delimiterBox->currentData().toChar(), &table, &error)) {
+	if (!readListSource(path, remote ? QChar() : delimiterBox->currentData().toChar(), &table, &error)) {
 		table.clear();
 		statusLabel->setText(moduleText("Import.ReadFailed") + QStringLiteral(": ") + error);
 	}
@@ -493,43 +439,9 @@ void CsvImportDialog::refreshPreview()
 	statusLabel->setText(status);
 }
 
-QVector<Entry> CsvImportDialog::entriesFrom(const CsvTable &table, const QStringList &mapping, bool header,
-					    bool skipEmpty)
-{
-	QVector<Entry> entries;
-	for (int row = header && !table.isEmpty() ? 1 : 0; row < table.size(); ++row) {
-		const QStringList &source = table.at(row);
-
-		Entry entry;
-		bool hasContent = false;
-		for (int column = 0; column < mapping.size() && column < source.size(); ++column) {
-			const int field = mapping.at(column).toInt();
-			const QString value = source.at(column).trimmed();
-			if (field <= static_cast<int>(Field::Ignore))
-				continue;
-
-			/* The four texts are a row's first four cells, whatever the list calls them. */
-			if (field <= static_cast<int>(Field::SecondarySubtitle))
-				entry.setCell(field - static_cast<int>(Field::Text), value);
-			else if (field == static_cast<int>(Field::LogoPath))
-				entry.logo.path = value;
-			else if (field >= static_cast<int>(Field::Cell))
-				entry.setCell(field - static_cast<int>(Field::Cell), value);
-			else if (const int height = value.toInt(); height > 0)
-				entry.logo.maxHeight = height;
-
-			hasContent = hasContent || !value.isEmpty();
-		}
-
-		if (!skipEmpty || hasContent)
-			entries.append(entry);
-	}
-	return entries;
-}
-
 void CsvImportDialog::accept()
 {
-	imported = entriesFrom(table, mappingIds(), headerBox->isChecked(), skipEmptyBox->isChecked());
+	imported = binding().read(table, skipEmptyBox->isChecked());
 	QDialog::accept();
 }
 

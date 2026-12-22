@@ -508,6 +508,8 @@ private:
 	QComboBox *condition = nullptr;
 	QLineEdit *conditionVariable = nullptr;
 	QToolButton *resyncButton = nullptr;
+	QLineEdit *listSource = nullptr;
+	QCheckBox *listLive = nullptr;
 	QToolButton *entryIconButton = nullptr;
 	QSpinBox *indentStep = nullptr;
 	QSpinBox *subtitleGap = nullptr;
