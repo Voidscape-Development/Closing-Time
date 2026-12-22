@@ -348,6 +348,27 @@ CT_SUITE(balanced_grid_fill, "A balanced grid shares its rows out evenly")
 	      "which it does not when the rows fall as they come");
 }
 
+CT_SUITE(container_chunks, "A long list inside containers paints the same a chunk at a time as all at once")
+{
+	/* Tall enough for several chunks, inside a row inside a group, lined up at the bottom. */
+	QStringList names;
+	for (int i = 0; i < 160; ++i)
+		names.append(QStringLiteral("Name %1").arg(i));
+	Section row = unpadded(SectionType::Row);
+	row.cellAlign = StickyAnchor::Bottom;
+	row.children = {textList(names), textList(names.mid(0, 90))};
+	Section group = unpadded(SectionType::Group);
+	group.children = {title(QStringLiteral("Everyone")), row, textList(names.mid(0, 40))};
+
+	const Document document = documentWith(group);
+	const Strip strip = renderStrip(document);
+	checkEq(tilingProblem(strip), QString(), "the strip tiles");
+	const QImage chunked = flatten(strip);
+	const QImage whole = RollRenderer(nullptr).paintReference(document);
+	check(chunked.size() == whole.size() && chunked == whole.convertToFormat(chunked.format()),
+	      "and matches the roll painted in one piece");
+}
+
 CT_SUITE(icon_pack, "Built-in icons draw as logos, in the text's ink")
 {
 	check(iconNames().contains(QStringLiteral("twitch")) && iconNames().contains(QStringLiteral("heart")),

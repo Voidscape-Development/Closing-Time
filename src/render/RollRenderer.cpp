@@ -386,9 +386,9 @@ void paintStyledLayout(QPainter *painter, const QTextLayout &layout, const TextS
 		       const QRectF &box, const QVector<InlineIcon> &icons = {})
 {
 	/* Each icon over the letter holding its place: centered on the capitals, in the run's own ink. */
-	const QFontMetricsF metrics(layout.font());
-	const qreal iconHeight = capHeightOf(metrics) * kInlineIconScale;
 	for (const InlineIcon &icon : icons) {
+		const QFontMetricsF metrics(layout.font());
+		const qreal iconHeight = capHeightOf(metrics) * kInlineIconScale;
 		const QTextLine line = layout.lineForTextPosition(icon.position);
 		if (!line.isValid())
 			continue;
@@ -2046,6 +2046,8 @@ int pictureMargin(const Document &document, const Section &section);
 struct RowLedger {
 	QVector<int> *record = nullptr;
 	const QVector<int> *replay = nullptr;
+	/* Where this section's own rows start. Past 0 only for a section inside a container. */
+	int base = 0;
 
 	void note(int height) const
 	{
@@ -2054,7 +2056,44 @@ struct RowLedger {
 	}
 
 	/* The recorded height of a row, or -1 when there is none to hand. */
-	int height(int row) const { return replay && row >= 0 && row < replay->size() ? replay->at(row) : -1; }
+	int height(int row) const
+	{
+		return replay && row >= 0 && base + row < replay->size() ? replay->at(base + row) : -1;
+	}
+
+	/*
+	 * A container's ledger is its children's, end to end, each led by two numbers: how many entries
+	 * the child took, and how tall it came out. That is what lets a chunk of a group skip the
+	 * children it cannot see, and a list inside one skip its rows, exactly as at the top level.
+	 * `at` is where the child's stretch starts; a container counts it up from its own base.
+	 */
+	RowLedger open(int at) const
+	{
+		if (!record)
+			return RowLedger{nullptr, replay, at + 2};
+		record->append({0, 0});
+		return RowLedger{record, nullptr, static_cast<int>(record->size())};
+	}
+
+	void close(const RowLedger &child, int height, int *at) const
+	{
+		if (record) {
+			(*record)[child.base - 2] = static_cast<int>(record->size()) - child.base;
+			(*record)[child.base - 1] = height;
+		} else {
+			skim(at);
+		}
+	}
+
+	/* The height recorded for the child whose stretch starts at `*at`, which moves past it; -1 for none. */
+	int skim(int *at) const
+	{
+		if (!replay || *at < 0 || *at + 1 >= replay->size())
+			return -1;
+		const int height = replay->at(*at + 1);
+		*at += 2 + replay->at(*at);
+		return height;
+	}
 };
 
 /*
@@ -2137,15 +2176,33 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
  */
 int layoutChildren(QPainter *painter, const Section &parent, const Document &document, const LogoSource &logos,
 		   BridgeArtCache *bridges, DividerArtCache *dividers, int top, BoxCollector *boxes,
-		   AnimatedCollector *animated, StickyCollector *sticky, CueCollector *cues, const Frame &frame)
+		   AnimatedCollector *animated, StickyCollector *sticky, CueCollector *cues, const Frame &frame,
+		   const RowLedger &ledger = RowLedger())
 {
+	const bool clipped = painter && painter->hasClipping();
+	const QRectF clip = clipped ? painter->clipBoundingRect() : QRectF();
+
 	int y = top;
+	int at = ledger.base;
 	for (const Section &child : parent.children) {
 		if (!child.visible)
 			continue;
 
-		y += layoutSection(painter, child, document, logos, bridges, dividers, y, boxes, animated, sticky,
-				   RowLedger(), cues, frame);
+		/* A child the painter cannot reach is known by its recorded height and not laid out at all. */
+		int probe = at;
+		int height = clipped ? ledger.skim(&probe) : -1;
+		if (height >= 0) {
+			const int margin = pictureMargin(document, child);
+			if (y + height + margin >= clip.top() && y - margin <= clip.bottom())
+				height = -1;
+		}
+
+		const RowLedger rows = ledger.open(at);
+		if (height < 0)
+			height = layoutSection(painter, child, document, logos, bridges, dividers, y, boxes, animated,
+					       sticky, rows, cues, frame);
+		ledger.close(rows, height, &at);
+		y += height;
 	}
 
 	return y - top;
@@ -2348,7 +2405,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 	case SectionType::Group:
 		/* A folder: its children one under the next, inside whatever box the group was given. */
 		y += layoutChildren(painter, section, document, logos, bridges, dividers, y, boxes, animated, sticky,
-				    cues, Frame{contentX, contentWidth});
+				    cues, Frame{contentX, contentWidth}, ledger);
 		break;
 
 	case SectionType::Row: {
@@ -2374,26 +2431,43 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 
 		const double room = std::max(1.0, contentWidth - (cells.size() - 1.0) * section.columnGap);
 		QVector<Frame> frames;
-		QVector<int> heights;
-		int rowHeight = 0;
 		double used = 0.0;
-		for (int i = 0; i < cells.size(); ++i) {
-			const double share = std::max(0.01, cells.at(i)->sectionWidth) / weights * room;
-			frames.append(Frame{contentX + qRound(used + i * section.columnGap), std::max(1, qRound(share)),
-					    true});
+		for (const Section *cell : std::as_const(cells)) {
+			const double share = std::max(0.01, cell->sectionWidth) / weights * room;
+			frames.append(Frame{contentX + qRound(used + frames.size() * section.columnGap),
+					    std::max(1, qRound(share)), true});
 			used += share;
-			heights.append(layoutSection(nullptr, *cells.at(i), document, logos, bridges, dividers, y,
-						     nullptr, nullptr, nullptr, RowLedger(), nullptr, frames.at(i)));
+		}
+
+		/*
+		 * Cells lined up at the top need no height but their own, so they are laid out once. Any
+		 * other alignment needs every height first: read back from the ledger when a chunk is being
+		 * painted, measured otherwise.
+		 */
+		const bool aligned = section.cellAlign != StickyAnchor::Top;
+		QVector<int> heights(cells.size(), 0);
+		int rowHeight = 0;
+		for (int i = 0, peek = ledger.base; aligned && i < cells.size(); ++i) {
+			const int known = ledger.skim(&peek);
+			heights[i] = known >= 0 ? known
+						: layoutSection(nullptr, *cells.at(i), document, logos, bridges,
+								dividers, y, nullptr, nullptr, nullptr, RowLedger(),
+								nullptr, frames.at(i));
 			rowHeight = std::max(rowHeight, heights.at(i));
 		}
 
-		/* Laid out a second time only for somebody: a painter, or a collector to report to. */
-		if (painter || boxes || animated || sticky || cues) {
-			for (int i = 0; i < cells.size(); ++i) {
+		/* The pass that draws, reports and records -- and, for cells at the top, measures as well. */
+		if (!aligned || painter || boxes || animated || sticky || cues || ledger.record) {
+			for (int i = 0, at = ledger.base; i < cells.size(); ++i) {
 				const int cellTop = y + qRound((rowHeight - heights.at(i)) *
 							       stickyAnchorFraction(section.cellAlign));
-				layoutSection(painter, *cells.at(i), document, logos, bridges, dividers, cellTop, boxes,
-					      animated, sticky, RowLedger(), cues, frames.at(i));
+				const RowLedger rows = ledger.open(at);
+				const int height = layoutSection(painter, *cells.at(i), document, logos, bridges,
+								 dividers, aligned ? cellTop : y, boxes, animated,
+								 sticky, rows, cues, frames.at(i));
+				ledger.close(rows, height, &at);
+				if (!aligned)
+					rowHeight = std::max(rowHeight, height);
 			}
 		}
 		y += rowHeight;

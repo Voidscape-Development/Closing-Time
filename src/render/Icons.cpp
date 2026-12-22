@@ -73,9 +73,10 @@ qreal iconAspect(const QString &name)
 
 void paintIcon(QPainter *painter, const QString &name, const QRectF &rect)
 {
-	const QImage image = iconImage(name, std::max(1, qCeil(rect.height() * 2.0)));
-	if (!image.isNull())
-		painter->drawImage(rect, image);
+	/* Straight from the vectors, at whatever size and offset the painter is working at. */
+	const QMutexLocker locker(&iconLock);
+	if (QSvgRenderer *renderer = iconRenderer(name))
+		renderer->render(painter, rect);
 }
 
 QImage iconImage(const QString &name, int height)

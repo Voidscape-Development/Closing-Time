@@ -38,7 +38,10 @@ const QStringList &iconNames();
 /* The icon's width as a multiple of its height; 1 for a name that is not an icon. */
 qreal iconAspect(const QString &name);
 
-/* Draws the icon as a white silhouette filling `rect`. Nothing is drawn for an unknown name. */
+/*
+ * Draws the icon filling `rect`. Only its shape is meant to be used: whoever draws one inks its
+ * alpha, so the color a file happens to be drawn in never shows. Nothing for an unknown name.
+ */
 void paintIcon(QPainter *painter, const QString &name, const QRectF &rect);
 
 /* The icon as a picture `height` pixels tall, or a null image for an unknown name. */

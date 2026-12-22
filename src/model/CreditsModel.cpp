@@ -2539,11 +2539,18 @@ void arrangeEntries(Section &section)
 		section.entries = kept;
 	}
 	if (section.entrySort != EntrySort::None) {
+		/* Keys made once a row, not once a comparison, and the rows moved once at the end. */
+		QVector<std::pair<QString, int>> order;
+		for (int i = 0; i < section.entries.size(); ++i)
+			order.append({sortKey(section.entries.at(i), section.entrySortKey), i});
 		const bool descending = section.entrySort == EntrySort::Descending;
-		std::stable_sort(section.entries.begin(), section.entries.end(), [&](const Entry &a, const Entry &b) {
-			const QString left = sortKey(a, section.entrySortKey), right = sortKey(b, section.entrySortKey);
-			return descending ? naturalLess(right, left) : naturalLess(left, right);
+		std::stable_sort(order.begin(), order.end(), [descending](const auto &a, const auto &b) {
+			return descending ? naturalLess(b.first, a.first) : naturalLess(a.first, b.first);
 		});
+		QVector<Entry> sorted;
+		for (const auto &[key, index] : std::as_const(order))
+			sorted.append(section.entries.at(index));
+		section.entries = sorted;
 	}
 }
 
@@ -2581,12 +2588,12 @@ Document Document::resolved() const
 		}
 		arrangeEntries(section);
 
+		if (section.condition == SectionCondition::Always || !section.visible)
+			return;
 		const bool set = !variableValue(section.conditionVariable).trimmed().isEmpty();
-		const bool shown = section.condition == SectionCondition::Always ||
-				   (section.condition == SectionCondition::HasContent && hasContent(section)) ||
-				   (section.condition == SectionCondition::VariableSet && set) ||
-				   (section.condition == SectionCondition::VariableEmpty && !set);
-		section.visible = section.visible && shown;
+		section.visible = section.condition == SectionCondition::HasContent    ? hasContent(section)
+				  : section.condition == SectionCondition::VariableSet ? set
+										       : !set;
 	};
 	for (Section &section : out.sections)
 		walk(section);

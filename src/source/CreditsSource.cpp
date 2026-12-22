@@ -1168,9 +1168,11 @@ auto playbackOf(const Document &document)
 void refreshAmbient(CreditsSourceData *data)
 {
 	Document &document = data->document;
-	const Document before = document.contentOnly();
+	const QVector<Variable> was = document.ambientVariables;
 	if (document.refreshAmbientVariables(QString::fromUtf8(obs_source_get_name(data->source)))) {
 		Document content = document.contentOnly();
+		Document before = content;
+		before.ambientVariables = was;
 		const bool redraw = !(content.resolved() == before.resolved());
 		data->renderedFrom = std::move(content);
 		if (redraw)
@@ -1225,9 +1227,12 @@ void update(void *raw, obs_data_t *settings)
 	 * A variable set from outside -- a name over obs-websocket, mid-roll -- changes what is drawn
 	 * and nothing else: the roll is laid out again under the frame and carries on from where it is.
 	 */
-	Document sameVariables = data->renderedFrom;
-	sameVariables.variables = content.variables;
-	const bool restart = contentChanged && !(content == sameVariables);
+	bool restart = false;
+	if (contentChanged) {
+		Document sameVariables = data->renderedFrom;
+		sameVariables.variables = content.variables;
+		restart = !(content == sameVariables);
+	}
 	if (contentChanged) {
 		data->renderedFrom = std::move(content);
 		queueRebuild(data);
