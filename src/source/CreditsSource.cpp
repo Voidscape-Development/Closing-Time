@@ -230,6 +230,9 @@ struct CreditsSourceData {
 	 * the multiview is rendered several times a frame.
 	 */
 	uint64_t lastUploadFrame = UINT64_MAX;
+	qint64 uploadedThisFrame = 0;
+	/* Where a run of draws is put together before it is shown faded; see videoRender. */
+	gs_texrender_t *scratch = nullptr;
 	/* Set once a frame has gone out without a picture it needed, so it is logged once per layout. */
 	bool fellBehind = false;
 	/* The video frame the source was last drawn in, which is how a plan knows it is being looked at. */
@@ -433,14 +436,21 @@ void runRebuild(CreditsSourceData *data, const Document &document, const QString
  *
  * Graphics thread only.
  */
+/* A line of a roll is a few tens of kilobytes; a panel's band can be megabytes, and is the frame's one. */
+constexpr qint64 kUploadAheadBytes = 512 * 1024;
+
 bool uploadSpent(const CreditsSourceData *data)
 {
-	return data->lastUploadFrame == obs_get_video_frame_time();
+	return data->lastUploadFrame == obs_get_video_frame_time() && data->uploadedThisFrame >= kUploadAheadBytes;
 }
 
-void spendUpload(CreditsSourceData *data)
+void spendUpload(CreditsSourceData *data, qint64 bytes)
 {
-	data->lastUploadFrame = obs_get_video_frame_time();
+	const uint64_t frame = obs_get_video_frame_time();
+	if (data->lastUploadFrame != frame)
+		data->uploadedThisFrame = 0;
+	data->lastUploadFrame = frame;
+	data->uploadedThisFrame += bytes;
 }
 
 /*
@@ -503,8 +513,8 @@ bool uploadChunk(CreditsSourceData *data, quint64 key, bool now)
 	}
 
 	const QPoint pictureOffset = it->image.offset();
+	spendUpload(data, it->image.sizeInBytes());
 	data->ready.erase(it);
-	spendUpload(data);
 
 	if (!texture)
 		return false;
@@ -666,10 +676,8 @@ void planPictures(CreditsSourceData *data)
  */
 void uploadAhead(CreditsSourceData *data)
 {
-	if (data->ready.isEmpty() || uploadSpent(data))
-		return;
-
-	uploadChunk(data, data->ready.constBegin().key(), false);
+	while (!data->ready.isEmpty() && !uploadSpent(data))
+		uploadChunk(data, data->ready.constBegin().key(), false);
 }
 
 /*
@@ -1417,6 +1425,7 @@ void destroy(void *raw)
 	releaseTextures(data);
 	if (data->effect)
 		gs_effect_destroy(data->effect);
+	gs_texrender_destroy(data->scratch);
 	obs_leave_graphics();
 
 	delete data;
@@ -1610,12 +1619,28 @@ float4 PSDraw(VertOut vert_in) : TARGET
 	return float4(linear_rgb * rgba.a, rgba.a) * (alpha * fade);
 }
 
+float4 PSComposite(VertOut vert_in) : TARGET
+{
+	float y = vert_in.canvas.y;
+	float fade = lerp(1.0, edge_ramp(y, fade_top) * edge_ramp(canvas_height - y, fade_bottom), fade_on);
+	return image.Sample(textureSampler, vert_in.uv) * (alpha * fade);
+}
+
 technique Draw
 {
 	pass
 	{
 		vertex_shader = VSDefault(vert_in);
 		pixel_shader  = PSDraw(vert_in);
+	}
+}
+
+technique Composite
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSComposite(vert_in);
 	}
 }
 )";
@@ -1823,13 +1848,6 @@ void videoRender(void *raw, gs_effect_t *)
 	}
 	const bool fades = data->document.edgeFadeTop > 0 || data->document.edgeFadeBottom > 0;
 
-	/* The same for every draw in the frame, so set once rather than once a picture. */
-	if (fadeOnParam) {
-		gs_effect_set_float(data->fadeTopParam, static_cast<float>(data->document.edgeFadeTop));
-		gs_effect_set_float(data->fadeBottomParam, static_cast<float>(data->document.edgeFadeBottom));
-		gs_effect_set_float(data->canvasHeightParam, static_cast<float>(canvasHeight));
-	}
-
 	/*
 	 * Premultiplied, because the pictures are -- see RollRenderer::rasterize. It is also what OBS
 	 * itself expects of a source: a straight-alpha blend applied to the alpha channel as well writes
@@ -1839,14 +1857,16 @@ void videoRender(void *raw, gs_effect_t *)
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
-	while (gs_effect_loop(effect, "Draw")) {
-		for (const DrawItem &item : list) {
+	/* The pictures of one run, each over the ones before it, as they are. Inside an effect loop. */
+	const auto drawRun = [&](const DrawRun &run) {
+		for (int index = run.begin; index < run.end; ++index) {
+			const DrawItem &item = list.at(index);
 			QPoint offset;
 			gs_texture_t *texture = textureFor(data, item.source, &offset);
 			if (!texture)
 				continue;
 
-			/* A chunk's texture is its ink alone; the draw is fitted to the part of the chunk it covers. */
+			/* A piece's texture is its ink alone; the draw is fitted to the part of the piece it covers. */
 			QRectF target = item.target;
 			QRectF source = item.sourceRect;
 			if (item.source.kind == DrawSource::Kind::Chunk &&
@@ -1857,12 +1877,60 @@ void videoRender(void *raw, gs_effect_t *)
 				continue;
 
 			gs_effect_set_texture(imageParam, texture);
-			if (alphaParam)
-				gs_effect_set_float(alphaParam, static_cast<float>(item.alpha));
-			if (fadeOnParam)
-				gs_effect_set_float(fadeOnParam, fades && item.edgeFade ? 1.0f : 0.0f);
 			drawQuad(texture, target, source);
 		}
+	};
+	const auto setShown = [&](double alpha, bool fading) {
+		if (alphaParam)
+			gs_effect_set_float(alphaParam, static_cast<float>(alpha));
+		/* All of them every time: an effect forgets what it was told when a technique ends. */
+		if (fadeOnParam) {
+			gs_effect_set_float(fadeOnParam, fading ? 1.0f : 0.0f);
+			gs_effect_set_float(data->fadeTopParam, static_cast<float>(data->document.edgeFadeTop));
+			gs_effect_set_float(data->fadeBottomParam, static_cast<float>(data->document.edgeFadeBottom));
+			gs_effect_set_float(data->canvasHeightParam, static_cast<float>(canvasHeight));
+		}
+	};
+
+	/*
+	 * A roll is drawn piece by piece -- a line, a logo, a panel -- and pieces lie over one another.
+	 * Drawn straight to the frame that is right as long as each is drawn whole. A run that is shown
+	 * at less than full strength, or fades toward the frame's edges, is not: a faded line over a
+	 * faded panel lets the panel through the line. So such a run is put together first, in linear
+	 * light as the frame is, in a float target the size of the canvas, and that is shown faded.
+	 */
+	for (const DrawRun &run : drawRuns(list, fades)) {
+		const DrawItem &first = list.at(run.begin);
+		if (!run.flatten || !alphaParam) {
+			setShown(first.alpha, false);
+			while (gs_effect_loop(effect, "Draw"))
+				drawRun(run);
+			continue;
+		}
+
+		if (!data->scratch)
+			data->scratch = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		gs_texrender_reset(data->scratch);
+		if (!gs_texrender_begin(data->scratch, static_cast<uint32_t>(canvasWidth),
+					static_cast<uint32_t>(canvasHeight)))
+			continue;
+
+		struct vec4 clear;
+		vec4_zero(&clear);
+		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+		gs_ortho(0.0f, static_cast<float>(canvasWidth), 0.0f, static_cast<float>(canvasHeight), -100.0f,
+			 100.0f);
+		setShown(1.0, false);
+		while (gs_effect_loop(effect, "Draw"))
+			drawRun(run);
+		gs_texrender_end(data->scratch);
+
+		gs_texture_t *flattened = gs_texrender_get_texture(data->scratch);
+		setShown(first.alpha, fades && first.edgeFade);
+		gs_effect_set_texture(imageParam, flattened);
+		while (gs_effect_loop(effect, "Composite"))
+			drawQuad(flattened, QRectF(0, 0, canvasWidth, canvasHeight),
+				 QRectF(0, 0, canvasWidth, canvasHeight));
 	}
 
 	gs_blend_state_pop();

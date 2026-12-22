@@ -915,16 +915,69 @@ struct LayoutNode {
 	/* A sticky block's slot: a picture of its own, and never part of the picture around it. */
 	bool block = false;
 	std::shared_ptr<const LogoUse> logo;
+	/*
+	 * A hash of everything `paint` draws from, for a leaf that can say so cheaply; 0 for one that
+	 * cannot, which is then keyed off its whole section. Nothing about where it is: see RollPiece.
+	 */
+	quint64 key = 0;
 	std::vector<LayoutNode> children;
 
-	void draw(const QRectF &where, Paint with)
+	void draw(const QRectF &where, Paint with, quint64 content = 0)
 	{
 		LayoutNode leaf;
 		leaf.rect = where;
 		leaf.paint = std::move(with);
+		leaf.key = content;
 		children.push_back(std::move(leaf));
 	}
 };
+
+quint64 hashBytes(const QByteArray &bytes)
+{
+	const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
+	quint64 key = 0;
+	for (int i = 0; i < 8; ++i)
+		key = (key << 8) | static_cast<quint8>(digest.at(i));
+	return key;
+}
+
+/* SplitMix64's finalizer: spreads a combination of keys over all 64 bits. */
+quint64 mix(quint64 value)
+{
+	value += 0x9e3779b97f4a7c15ULL;
+	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+	return value ^ (value >> 31);
+}
+
+/*
+ * A style as a key. Saving one to hash it is most of what keying a line costs and a roll sets
+ * thousands of lines in a handful of styles, so the last few are remembered -- by value, since a
+ * style handed to a layout call is often a temporary. Render thread only, like everything here.
+ */
+quint64 styleKey(const TextStyle &style)
+{
+	thread_local std::vector<std::pair<TextStyle, quint64>> known;
+	for (const auto &[seen, key] : known) {
+		if (seen == style)
+			return key;
+	}
+	OBSDataAutoRelease data = obs_data_create();
+	style.save(data);
+	const quint64 key = hashBytes(QByteArray(obs_data_get_json(data)));
+	if (known.size() >= 64)
+		known.clear();
+	known.emplace_back(style, key);
+	return key;
+}
+
+/* The key of a leaf that sets `text` in `style` across `width`; `kind` tells apart the ways of setting it. */
+quint64 textKey(const QString &text, const TextStyle &style, qreal width, int kind)
+{
+	QByteArray bytes = text.toUtf8();
+	bytes.append('\0').append(QByteArray::number(width, 'g', 17)).append('|').append(QByteArray::number(kind));
+	return mix(hashBytes(bytes) ^ styleKey(style));
+}
 
 namespace {
 
@@ -932,8 +985,10 @@ int layoutText(LayoutNode *out, const QString &text, const TextStyle &style, qre
 {
 	const int height = layoutText(kMeasure, text, style, x, y, width);
 	if (out && height > 0) {
-		out->draw(QRectF(x, y, width, height),
-			  [=](QPainter *painter, const Tools &) { layoutText(painter, text, style, x, y, width); });
+		out->draw(
+			QRectF(x, y, width, height),
+			[=](QPainter *painter, const Tools &) { layoutText(painter, text, style, x, y, width); },
+			textKey(text, style, width, 0));
 	}
 	return height;
 }
@@ -943,9 +998,12 @@ int layoutParagraph(LayoutNode *out, const QString &text, const TextStyle &style
 {
 	const int height = layoutParagraph(kMeasure, text, style, justify, x, y, width);
 	if (out && height > 0) {
-		out->draw(QRectF(x, y, width, height), [=](QPainter *painter, const Tools &) {
-			layoutParagraph(painter, text, style, justify, x, y, width);
-		});
+		out->draw(
+			QRectF(x, y, width, height),
+			[=](QPainter *painter, const Tools &) {
+				layoutParagraph(painter, text, style, justify, x, y, width);
+			},
+			textKey(text, style, width, justify ? 2 : 1));
 	}
 	return height;
 }
@@ -2098,9 +2156,17 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		if (!self || box.isEmpty())
 			return;
 		if (paint) {
-			self->draw(QRectF(box), [=](QPainter *painter, const Tools &with) {
-				paintLogo(painter, with.logos.resolve(ref), box, ink, ref.playback);
-			});
+			OBSDataAutoRelease saved = obs_data_create();
+			ref.save(saved);
+			QByteArray bytes(obs_data_get_json(saved));
+			bytes.append("|logo|").append(QByteArray::number(box.width())).append('x');
+			bytes.append(QByteArray::number(box.height()));
+			self->draw(
+				QRectF(box),
+				[=](QPainter *painter, const Tools &with) {
+					paintLogo(painter, with.logos.resolve(ref), box, ink, ref.playback);
+				},
+				mix(hashBytes(bytes) ^ styleKey(ink)));
 		}
 		record(LayoutBox::Kind::Logo, QRectF(box));
 		if (art.isAnimated())
@@ -3242,7 +3308,7 @@ void appendSectionFingerprint(QByteArray *out, const Document &document, const S
  * the roll carries and the stand-ins it names, and a version for the renderer itself -- bumped
  * whenever a change to the painting code would make an old picture of the same section wrong.
  */
-constexpr int kRasterVersion = 2;
+constexpr int kRasterVersion = 3;
 
 QByteArray documentFingerprint(const Document &document)
 {
@@ -3254,24 +3320,6 @@ QByteArray documentFingerprint(const Document &document)
 	for (const FontSubstitution &substitution : document.fontSubstitutions)
 		out.append(substitution.from.toUtf8()).append('>').append(substitution.to.toUtf8()).append('|');
 	return out;
-}
-
-quint64 hashBytes(const QByteArray &bytes)
-{
-	const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
-	quint64 key = 0;
-	for (int i = 0; i < 8; ++i)
-		key = (key << 8) | static_cast<quint8>(digest.at(i));
-	return key;
-}
-
-/* SplitMix64's finalizer: spreads a combination of keys over all 64 bits. */
-quint64 mix(quint64 value)
-{
-	value += 0x9e3779b97f4a7c15ULL;
-	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-	value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-	return value ^ (value >> 31);
 }
 
 /*
@@ -3432,42 +3480,45 @@ void LogoCache::invalidate(const QString &path)
 
 int RollLayer::chunkCount() const
 {
-	return pictureHeight <= 0 ? 0 : (pictureHeight + kChunkHeight - 1) / kChunkHeight;
+	return pieces.size();
 }
 
 int RollLayer::chunkTop(int chunk) const
 {
-	return chunk * kChunkHeight;
+	return pieces.at(chunk).top;
 }
 
 int RollLayer::chunkHeight(int chunk) const
 {
-	return std::clamp(pictureHeight - chunkTop(chunk), 0, kChunkHeight);
+	return pieces.at(chunk).height;
 }
 
 ChunkRows chunkRows(const RollLayer &layer, int chunk, qreal scale)
 {
 	const int rollTop = layer.pictureTop + layer.chunkTop(chunk);
-	const int rollBottom = rollTop + layer.chunkHeight(chunk);
-	const bool last = chunk == layer.chunkCount() - 1;
-
-	/*
-	 * Every boundary is rounded down, so the chunk below starts on exactly the row this one stops
-	 * on; the picture's own bottom edge is rounded up, so its last fraction of a row is not lost.
-	 */
+	/* Outward at both ends: a piece is a picture of its own, and keeps every row it touches. */
 	ChunkRows rows;
 	rows.top = qFloor(rollTop * scale);
-	const int bottom = last ? qCeil(rollBottom * scale) : qFloor(rollBottom * scale);
-	rows.height = std::max(0, bottom - rows.top);
+	rows.height = std::max(0, qCeil((rollTop + layer.chunkHeight(chunk)) * scale) - rows.top);
 	return rows;
 }
 
 quint64 chunkKey(const RollLayer &layer, int chunk, qreal scale)
 {
+	if (scale == 1.0)
+		return layer.pieces.at(chunk).key;
+
+	/*
+	 * At any other scale a piece lands part-way into a device row, and how far in is part of the
+	 * picture: to an eighth of a pixel, which is finer than can be seen and coarse enough that a
+	 * piece moved down the roll usually finds its picture again.
+	 */
 	quint64 scaleBits = 0;
 	const double exact = scale;
 	std::memcpy(&scaleBits, &exact, sizeof(scaleBits));
-	return mix(layer.key ^ mix(static_cast<quint64>(chunk) ^ mix(scaleBits)));
+	const double at = (layer.pictureTop + layer.chunkTop(chunk)) * scale;
+	const auto phase = static_cast<quint64>((at - std::floor(at)) * 8.0);
+	return mix(layer.pieces.at(chunk).key ^ mix(scaleBits ^ (phase << 56)));
 }
 
 TimelineInputs RollLayout::timelineInputs() const
@@ -3629,10 +3680,6 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 	 * the whole walk is linear in the length of the roll.
 	 */
 	int cursor = 0;
-	/* Where a picture starts relative to what it belongs to: a section's top, or a block's slot, already. */
-	const auto relativeTop = [](const RollLayer &layer) {
-		return layer.kind == RollLayer::Kind::Block ? layer.pictureTop : layer.pictureTop - layer.sectionTop;
-	};
 	const auto reuse = [&](const Section &section, const RollLayer &layer) -> quint64 {
 		if (!reusable)
 			return 0;
@@ -3645,13 +3692,10 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 				continue;
 			++seen;
 
-			const bool sameBounds = relativeTop(candidate) == relativeTop(layer) &&
-						candidate.pictureHeight == layer.pictureHeight &&
-						candidate.width == layer.width;
 			const Section &was = candidate.kind == RollLayer::Kind::Block
 						     ? *previous->blocks.at(candidate.block).source
 						     : previous->document->sections.at(candidate.section);
-			if (sameBounds && was == section) {
+			if (candidate.width == layer.width && was == section) {
 				cursor = i + 1;
 				++layout->reusedKeys;
 				return candidate.key;
@@ -3663,11 +3707,59 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 	const auto keyFor = [&](const Section &section, const RollLayer &layer) {
 		QByteArray bytes = context;
 		bytes.append(layer.kind == RollLayer::Kind::Block ? "block|" : "section|");
-		bytes.append(QByteArray::number(relativeTop(layer))).append('|');
-		bytes.append(QByteArray::number(layer.pictureHeight)).append('|');
 		bytes.append(layout->animated ? "holes|" : "stills|");
 		appendSectionFingerprint(&bytes, document, section);
 		return hashBytes(bytes);
+	};
+
+	/*
+	 * A layer's pieces: everything under `root` that paints, in the order it paints, each cut to at
+	 * most a chunk's rows. `stripTop` is the picture's top edge in strip space and `shift` how far
+	 * the tree has moved `root`'s own coordinates by the time they are the strip's.
+	 *
+	 * A piece's key is what it draws -- the leaf's own key where it has one, else its section's and
+	 * which of the section's leaves it is -- mixed with what else decides its pixels: how far into a
+	 * pixel it starts, where across the canvas it sits, and how much of it the picture's ends cut
+	 * off. Not its row in the roll, which is the one thing an edit above it changes.
+	 */
+	const quint64 contextKey = hashBytes(context + (layout->animated ? "|holes" : "|stills"));
+	const auto piecesOf = [&](RollLayer *layer, const LayoutNode &root, QPointF shift, int stripTop, qreal reach) {
+		quint64 ordinal = 0;
+		const std::function<void(const LayoutNode &, QPointF, bool)> walk = [&](const LayoutNode &node,
+											QPointF offset, bool top) {
+			if (node.block && !top)
+				return;
+			if (!top)
+				offset += node.shift;
+			if (node.paint) {
+				const QRectF rect = node.rect.translated(offset);
+				const int first = qFloor(rect.top() - reach);
+				const int from = std::max(first, stripTop);
+				const int to = std::min(qCeil(rect.bottom() + reach), stripTop + layer->pictureHeight);
+				const auto fraction = [](qreal value) {
+					return static_cast<quint64>(qRound64((value - std::floor(value)) * 64.0));
+				};
+				const quint64 placed = static_cast<quint64>(qRound64(std::floor(rect.left()) + 32768.0))
+							       << 16 |
+						       fraction(rect.left()) << 8 | fraction(rect.top());
+				const quint64 base = mix((node.key ? node.key : mix(layer->key ^ mix(ordinal))) ^
+							 mix(contextKey ^ placed));
+				for (int row = from, band = 0; row < to; row += kChunkHeight, ++band) {
+					RollPiece piece;
+					piece.top = row - stripTop;
+					piece.height = std::min(kChunkHeight, to - row);
+					piece.key = mix(base ^ mix(quint64(row - first) << 32 |
+								   quint64(piece.height) << 8 | quint64(band & 0xff)));
+					piece.node = &node;
+					piece.shift = offset;
+					layer->pieces.append(piece);
+				}
+				++ordinal;
+			}
+			for (const LayoutNode &child : node.children)
+				walk(child, offset, false);
+		};
+		walk(root, shift, &root != tree.get() && root.block);
 	};
 
 	for (int placedIndex = 0; placedIndex < placed.size(); ++placedIndex) {
@@ -3697,6 +3789,7 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		if (!layer.key)
 			layer.key = keyFor(*entry.section, layer);
 		layer.node = &tree->children.at(placedIndex);
+		piecesOf(&layer, *layer.node, QPointF(), layer.pictureTop, margin);
 
 		/*
 		 * A divider that draws itself on carries its own box, read off the tree, so the sweep runs
@@ -3741,6 +3834,9 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 			layer.key = mix(keyFor(block, layer) ^
 					mix(quint64(placement.frameX) << 32 | quint64(placement.frameWidth)));
 
+		layer.node = placement.node;
+		piecesOf(&layer, *placement.node, placement.shift, layer.sectionTop + layer.pictureTop,
+			 pictureMargin(document, document.sections.at(layer.section)));
 		placement.layer = layout->layers.size();
 		layout->layers.append(layer);
 	}
@@ -3759,17 +3855,17 @@ QImage RollRenderer::rasterize(const RollLayout &layout, int layerIndex, int chu
 		return QImage();
 
 	const FileDependencyScope scope(files);
-	const Document &document = *layout.document;
-	const Section &section = document.sections.at(layer.section);
-
+	const RollPiece &piece = layer.pieces.at(chunk);
 	const ChunkRows rows = chunkRows(layer, chunk, scale);
+
 	QImage image(std::max(1, qCeil(layer.width * scale)), std::max(1, rows.height),
 		     QImage::Format_ARGB32_Premultiplied);
 	image.fill(Qt::transparent);
 
 	QPainter painter(&image);
 	painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
-	/* Device rows first, so a chunk lands on exactly the rows chunkRows says, whatever the scale. */
+
+	/* Device rows first, so a piece lands on exactly the rows chunkRows says, whatever the scale. */
 	painter.translate(0, -rows.top);
 	/*
 	 * Only when there is a scale to apply. Even an identity scale makes the transform a scaling one
@@ -3785,27 +3881,18 @@ QImage RollRenderer::rasterize(const RollLayout &layout, int layerIndex, int chu
 	const Tools tools{LogoSource{logos, layout.animated ? animations : nullptr}, &bridges, &dividers};
 
 	/*
-	 * Clipped to the chunk -- grown by a couple of pixels so that the clip itself can never touch a
-	 * pixel the chunk keeps -- which is also what the walk over the tree leaves things out by.
+	 * From here in strip space: a block's origin is its slot's top. Clipped to the piece's rows --
+	 * grown by a couple of pixels so that the clip itself can never touch a pixel the piece keeps --
+	 * which only cuts anything for one band of a leaf too tall to be a single piece.
 	 */
-	const qreal chunkTop = layer.pictureTop + layer.chunkTop(chunk);
-	const qreal clipTop = (layer.kind == RollLayer::Kind::Block ? layer.sectionTop : 0) + chunkTop - 2.0;
-	const QRectF chunkClip(-2.0, clipTop, layer.width + 4.0, layer.chunkHeight(chunk) + 4.0);
-	const qreal reach = pictureMargin(document, section);
-
-	if (layer.kind == RollLayer::Kind::Block) {
-		/* A block's origin is its slot's top; what it holds is in strip space, moved as the tree moved it. */
-		const StickyBlockPlacement &placement = layout.blocks.at(layer.block);
-		painter.translate(0, -layer.sectionTop);
-		painter.setClipRect(chunkClip);
-		painter.translate(placement.shift);
-		paintNode(&painter, *placement.node, tools, chunkClip.translated(-placement.shift), reach, true);
-	} else {
-		painter.setClipRect(chunkClip);
-		paintNode(&painter, *layer.node, tools, chunkClip, reach);
-	}
-
+	const int origin = layer.kind == RollLayer::Kind::Block ? layer.sectionTop : 0;
+	painter.translate(0, -origin);
+	painter.setClipRect(
+		QRectF(-2.0, origin + layer.pictureTop + piece.top - 2.0, layer.width + 4.0, piece.height + 4.0));
+	painter.translate(piece.shift);
+	piece.node->paint(&painter, tools);
 	painter.end();
+
 	return cropToInk(image);
 }
 
@@ -3819,8 +3906,7 @@ QImage RollRenderer::rasterizeLayer(const RollLayout &layout, int layerIndex) co
 	picture.fill(Qt::transparent);
 
 	QPainter painter(&picture);
-	/* Assembly rather than compositing: the chunks partition the picture. */
-	painter.setCompositionMode(QPainter::CompositionMode_Source);
+	/* Composited as whoever draws the roll composites them: each piece over the ones before it. */
 	for (int chunk = 0; chunk < layer.chunkCount(); ++chunk) {
 		const QImage image = rasterize(layout, layerIndex, chunk);
 		painter.drawImage(image.offset() + QPoint(0, layer.chunkTop(chunk)), image);

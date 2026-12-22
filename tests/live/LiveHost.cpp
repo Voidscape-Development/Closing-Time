@@ -780,6 +780,11 @@ int main(int argc, char **argv)
 		Section card = Section::makeDefault(SectionType::Title);
 		card.text = QStringLiteral("SEE YOU NEXT TIME");
 		card.style.pixelSize = 96;
+		/* White type on a red panel: pieces of their own, which have to fade as one card. */
+		BackgroundPanel red;
+		red.fill = BackgroundFill::Color;
+		red.color = QColor(255, 0, 0);
+		card.backgroundEntry(BackgroundSlot::Section).panel = red;
 		block.children.push_back(card);
 		block.stickyEntrance = StickyEntrance::AfterRoll;
 		block.stickyFadeIn = 2.0;
@@ -796,7 +801,7 @@ int main(int argc, char **argv)
 
 		/* The strip clears the frame after (720 + strip) / 2000 s; sample the card through its fade. */
 		/* The title goes by, the frame goes dark, and then the card comes up: its first light is after the dark. */
-		int brightestEarly = -1, brightestLate = -1;
+		int brightestEarly = -1, brightestLate = -1, tintEarly = -1;
 		bool sawTitle = false, sawDark = false;
 		const auto started = std::chrono::steady_clock::now();
 		while (std::chrono::steady_clock::now() - started < std::chrono::seconds(5)) {
@@ -804,21 +809,31 @@ int main(int argc, char **argv)
 			const State state = stateOf(fading);
 			QImage f = renderSource(fading, W, H);
 			int brightest = 0;
-			for (int y = 0; y < H; ++y)
-				for (int x = 0; x < W; ++x)
+			QRgb whitest = 0;
+			for (int y = 0; y < H; ++y) {
+				for (int x = 0; x < W; ++x) {
 					brightest = std::max(brightest, qRed(f.pixel(x, y)));
+					if (qGreen(f.pixel(x, y)) > qGreen(whitest))
+						whitest = f.pixel(x, y);
+				}
+			}
 			if (brightest > 200)
 				sawTitle = true;
 			else if (sawTitle && brightest < 5)
 				sawDark = true;
-			else if (sawDark && brightestEarly < 0 && brightest > 5)
+			else if (sawDark && brightestEarly < 0 && brightest > 5) {
 				brightestEarly = brightest;
+				tintEarly = qGreen(whitest) > 0 ? qRed(whitest) - qGreen(whitest) : -1;
+			}
 			if (state.time > 4.0)
 				brightestLate = brightest;
 		}
 		std::printf("     first light on the card %d, at the end %d\n", brightestEarly, brightestLate);
 		check(brightestEarly > 0 && brightestEarly < 200, "the card comes up dim, part-way through its fade");
 		check(brightestLate >= 250, "and reaches full strength once it is up");
+		std::printf("     the type is %d redder than it is green while the card is dim\n", tintEarly);
+		check(tintEarly >= 0 && tintEarly <= 6,
+		      "its type fades as white, with none of the panel showing through it");
 		check(std::isinf(stateOf(fading).duration), "a card that holds forever leaves the roll with no end");
 	}
 

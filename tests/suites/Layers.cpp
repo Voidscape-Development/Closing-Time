@@ -289,11 +289,12 @@ CT_SUITE(layers_file_dependencies, "A picture knows which files it was drawn fro
 	check(!fileStampsCurrent(withArt), "as it does when the file goes away");
 }
 
-CT_SUITE(layers_chunks, "A tall picture is cut into chunks that meet at every scale")
+CT_SUITE(layers_chunks, "A picture is drawn piece by piece: one for each thing the layout placed")
 {
 	Section list = Section::makeDefault(SectionType::TextList);
 	for (int i = 0; i < 120; ++i)
 		list.entries.append(Entry{QStringLiteral("Name %1").arg(i), {}, {}, {}, {}});
+	list.entries[7].text = list.entries[3].text;
 
 	const RollLayoutPtr layout = layoutOf(documentWith(list));
 	if (layout->layers.isEmpty()) {
@@ -302,48 +303,77 @@ CT_SUITE(layers_chunks, "A tall picture is cut into chunks that meet at every sc
 	}
 
 	const RollLayer &layer = layout->layers.first();
-	check(layer.pictureHeight > kChunkHeight * 2, "the fixture is several chunks tall");
-	checkEq(layer.chunkCount(), (layer.pictureHeight + kChunkHeight - 1) / kChunkHeight,
-		"and cut into as many as it takes");
+	check(layer.pictureHeight > kChunkHeight * 2, "the fixture is far taller than any one picture may be");
+	checkEq(layer.chunkCount(), static_cast<int>(list.entries.size()),
+		"and is a piece for each name, not bands of the whole");
 
 	for (qreal scale : {1.0, 0.5, 0.37, 1.5}) {
 		const Context context(QStringLiteral("scale %1").arg(scale));
 
-		int expectedTop = chunkRows(layer, 0, scale).top;
-		int total = 0;
+		bool covered = true;
 		for (int chunk = 0; chunk < layer.chunkCount(); ++chunk) {
 			const ChunkRows rows = chunkRows(layer, chunk, scale);
-			checkEq(rows.top, expectedTop, "each chunk starts where the last one stopped");
-			expectedTop = rows.top + rows.height;
-			total += rows.height;
+			const double top = (layer.pictureTop + layer.chunkTop(chunk)) * scale;
+			covered = covered && rows.top <= top &&
+				  rows.top + rows.height >= top + layer.chunkHeight(chunk) * scale;
 		}
-		check(total >= qFloor(layer.pictureHeight * scale), "and between them they cover the picture");
-		check(chunkKey(layer, 0, scale) != chunkKey(layer, 1, scale), "every chunk has a key of its own");
+		check(covered, "every piece's rows cover it, whatever fraction of a pixel the scale puts it on");
+		check(chunkKey(layer, 0, scale) != chunkKey(layer, 1, scale), "different names are different pictures");
+		check(scale != 1.0 || chunkKey(layer, 3, scale) == chunkKey(layer, 7, scale),
+		      "and the same name twice is one picture");
 	}
 
-	check(chunkKey(layer, 0, 1.0) != chunkKey(layer, 0, 0.5), "and so does every scale");
+	check(chunkKey(layer, 0, 1.0) != chunkKey(layer, 0, 0.5), "a scale is a different picture too");
 
 	const RollRenderer renderer(&stills());
 	/*
-	 * Cut down to its ink: the picture sits inside the chunk's full rectangle at its offset, and a
-	 * column of names in the middle of a wide canvas is a fraction of the canvas wide.
+	 * Cut down to its ink: the picture sits inside the piece's full rows at its offset, and a name
+	 * in the middle of a wide canvas is a fraction of the canvas wide.
 	 */
 	const QImage half = renderer.rasterize(*layout, 0, 1, 0.5);
 	const QRect full(0, 0, qCeil(layout->width * 0.5), chunkRows(layer, 1, 0.5).height);
-	check(full.contains(QRect(half.offset(), half.size())), "a half-scale chunk lies inside its rows");
-	check(half.width() < full.width() / 2, "and is cut down to the names, a fraction of the canvas wide");
-	check(!inkOf(half).isEmpty(), "with the names drawn into it");
+	check(full.contains(QRect(half.offset(), half.size())), "a half-scale piece lies inside its rows");
+	check(half.width() < full.width() / 2, "and is cut down to the name, a fraction of the canvas wide");
+	check(!inkOf(half).isEmpty(), "with the name drawn into it");
 	checkEq(qAlpha(half.pixel(0, half.height() / 2)), 0, "keeping a transparent edge for filtering to fade into");
 
-	/* Nothing in it at all: a single transparent pixel rather than a canvas-wide nothing. */
+	/* An edit moves everything under it and redraws only what it changed. */
+	Section edited = list;
+	edited.entries[5].text = QStringLiteral("A name\nover two lines");
+	const RollLayoutPtr after = layoutOf(documentWith(edited));
+	const RollLayer &moved = after->layers.first();
+	int kept = 0;
+	for (int chunk = 0; chunk < layer.chunkCount(); ++chunk)
+		kept += chunkKey(layer, chunk, 1.0) == chunkKey(moved, chunk, 1.0) ? 1 : 0;
+	checkEq(kept, layer.chunkCount() - 1, "a name grown by a line is the one new picture in the list");
+	check(moved.chunkTop(100) > layer.chunkTop(100), "though every name under it has moved down");
+
+	/* A leaf too tall to be one picture -- a panel behind the whole list -- is cut into bands that meet. */
+	Section paneled = list;
+	BackgroundPanel flat;
+	flat.fill = BackgroundFill::Color;
+	flat.color = QColor(255, 0, 0);
+	paneled.backgroundEntry(BackgroundSlot::Section).panel = flat;
+	const RollLayoutPtr backed = layoutOf(documentWith(paneled));
+	const RollLayer &tall = backed->layers.first();
+	int bands = 0;
+	int bottom = -1;
+	bool meet = true;
+	for (int chunk = 0; chunk < tall.chunkCount() && tall.pieces.at(chunk).node == tall.pieces.first().node;
+	     ++chunk) {
+		meet = meet && (bottom < 0 || tall.chunkTop(chunk) == bottom) &&
+		       tall.chunkHeight(chunk) <= kChunkHeight;
+		bottom = tall.chunkTop(chunk) + tall.chunkHeight(chunk);
+		++bands;
+	}
+	check(bands > 2 && meet, "each band starting on the row the last one stopped at");
+	checkEq(tall.chunkCount(), bands + layer.chunkCount(), "with the names over it, a piece each as before");
+
+	/* Nothing to draw is no pieces at all, rather than a picture of nothing. */
 	Section spacer = Section::makeDefault(SectionType::Spacer);
 	spacer.spacerHeight = 300;
 	const RollLayoutPtr blank = layoutOf(documentWith(spacer));
-	if (!blank->layers.isEmpty()) {
-		const QImage nothing = renderer.rasterize(*blank, 0, 0);
-		check(nothing.size() == QSize(1, 1) && qAlpha(nothing.pixel(0, 0)) == 0,
-		      "an empty chunk is a single transparent pixel");
-	}
+	check(blank->layers.isEmpty() || blank->layers.first().chunkCount() == 0, "a spacer has nothing to rasterize");
 }
 
 CT_SUITE(layers_cancelled, "A layout that has been overtaken stops")
@@ -479,10 +509,63 @@ CT_SUITE(compositor_canvas, "One moment of the roll on the canvas")
 			continue;
 		found = true;
 		checkNear(item.alpha, 0.5, 1e-9, "the card is drawn at its fade's opacity");
-		checkNear(item.target.top(), std::max(0.0, placement.pinnedTop(document.height) - placement.margin),
-			  1e-6, "at the pin");
+		/* A piece sits in the card's picture where it was laid out; the picture's top is the pin less its margin. */
+		checkNear(item.target.top() - layout->layers.at(placement.layer).chunkTop(item.source.chunk),
+			  placement.pinnedTop(document.height) - placement.margin, 1e-6, "at the pin");
 	}
 	check(found, "the card is drawn while it fades up");
+}
+
+CT_SUITE(compositor_groups, "Pieces that belong together fade as one")
+{
+	/* White type on a red panel, in a card half way through fading up. */
+	Section card = namedTitle(QStringLiteral("THE END"));
+	BackgroundPanel red;
+	red.fill = BackgroundFill::Color;
+	red.color = QColor(255, 0, 0);
+	card.backgroundEntry(BackgroundSlot::Section).panel = red;
+	Section block = Section::makeDefault(SectionType::StickyBlock);
+	block.children.clear();
+	block.children.push_back(card);
+	block.stickyEntrance = StickyEntrance::AfterRoll;
+	block.stickyFadeIn = 2.0;
+
+	Document document = documentWith({namedTitle(QStringLiteral("Cast")), block});
+	document.height = 720;
+	const RollLayoutPtr layout = layoutOf(document);
+	const RollTimeline timeline(layout->timelineInputs());
+	const RollFrame fading = timeline.evaluate(timeline.schedules().at(0).enter + 1.0);
+	const DrawList list = composeFrame(*layout, fading, ComposeView::canvas(fading, document.height));
+
+	const QVector<DrawRun> runs = drawRuns(list, false);
+	check(runs.size() == 1 && runs.first().flatten && runs.first().end - runs.first().begin >= 2,
+	      "the card's panel and its type are one run, put together before it is shown");
+
+	const RollRenderer renderer(&stills());
+	QImage canvas(layout->width, document.height, QImage::Format_ARGB32_Premultiplied);
+	canvas.fill(Qt::black);
+	{
+		QPainter painter(&canvas);
+		paintDrawList(painter, list, [&](const DrawSource &source) {
+			return renderer.rasterize(*layout, source.layer, source.chunk);
+		});
+	}
+
+	/* The whitest pixel is inside a letter: half white over black, with none of the panel in it. */
+	QRgb whitest = 0;
+	int reddest = 0;
+	for (int y = 0; y < canvas.height(); ++y) {
+		for (int x = 0; x < canvas.width(); ++x) {
+			const QRgb pixel = canvas.pixel(x, y);
+			if (qGreen(pixel) > qGreen(whitest))
+				whitest = pixel;
+			if (qGreen(pixel) == 0)
+				reddest = std::max(reddest, qRed(pixel));
+		}
+	}
+	checkNear(qGreen(whitest), 128, 2, "the type is at half strength");
+	checkNear(qRed(whitest), qGreen(whitest), 1, "and still white: the panel does not show through it");
+	checkNear(reddest, 128, 2, "beside the panel at the same half strength");
 }
 
 CT_SUITE(raster_cache, "Rasterized chunks are kept, aged out, and dropped when their files change")

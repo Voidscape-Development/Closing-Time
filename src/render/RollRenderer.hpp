@@ -386,6 +386,24 @@ struct LayerReveal {
 	QPair<double, double> drawnSpan(double progress) const;
 };
 
+/*
+ * One piece of a layer's picture: what a single leaf of the layout tree paints -- a line of text, a
+ * logo, a panel -- or, for a leaf taller than a chunk may be, one band of it. Pieces are what is
+ * rasterized, cached and uploaded, and a layer is drawn by drawing its pieces in order.
+ *
+ * A piece's key says what it looks like and nothing about where it is, so a name that an edit moved
+ * down the roll is still the same picture, and two lines that read the same are one.
+ */
+struct RollPiece {
+	/* Its rows, relative to the layer's picture top. Pieces overlap wherever what they paint does. */
+	int top = 0;
+	int height = 0;
+	quint64 key = 0;
+	/* What paints it, and how far the tree moved that from where it was laid out. */
+	const LayoutNode *node = nullptr;
+	QPointF shift;
+};
+
 struct RollLayer {
 	enum class Kind {
 		/* A top-level section. Its origin is the top of the strip; it scrolls with the roll. */
@@ -422,6 +440,8 @@ struct RollLayer {
 
 	/* What the picture is painted from: the section's node in RollLayout::tree, or a block's. */
 	const LayoutNode *node = nullptr;
+	/* The picture, piece by piece, back to front. A chunk is a piece: `chunk` indexes this. */
+	QVector<RollPiece> pieces;
 
 	/*
 	 * A divider that draws itself on. Not part of `key`: the pixels are the same picture either way,

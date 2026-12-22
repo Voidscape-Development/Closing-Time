@@ -78,9 +78,27 @@ struct DrawItem {
 	 * of the roll.
 	 */
 	bool edgeFade = false;
+	/*
+	 * What it is a part of: the roll, one card, one page. The pieces of a group are drawn over one
+	 * another first and the group's opacity and edge fade applied to the result -- a line of text
+	 * over a panel fades as one thing, rather than the panel showing through the text half way.
+	 */
+	int group = 0;
 };
 
 using DrawList = QVector<DrawItem>;
+
+/*
+ * Where each run of a draw list ends: draws that belong together and are shown alike. `flatten` says
+ * whether the run has to be put together off to one side before it is shown -- it is less than
+ * opaque, or fades at the edges -- or can simply be drawn in place, which comes to the same pixels.
+ */
+struct DrawRun {
+	int begin = 0;
+	int end = 0;
+	bool flatten = false;
+};
+QVector<DrawRun> drawRuns(const DrawList &list, bool fades);
 
 /* How the roll is being looked at. */
 struct ComposeView {
@@ -155,15 +173,15 @@ QVector<DrawSource> chunksIn(const DrawList &list);
 using DrawImageLookup = std::function<QImage(const DrawSource &)>;
 
 /*
- * Executes a draw list with QPainter, offset by `origin`. A draw whose picture cannot be found is
- * skipped rather than failing the frame.
+ * Executes a draw list with QPainter, offset by `origin`, run by run (see drawRuns). A draw whose
+ * picture cannot be found is skipped rather than failing the frame.
  */
 void paintDrawList(QPainter &painter, const DrawList &list, const DrawImageLookup &image, QPointF origin = {});
 
 /*
- * The same, with the view's edge fade applied to every draw that takes one: those are painted into a
- * buffer the size of `area` (in view pixels, before `origin`) and faded there, the rest straight on.
- * Order is kept -- a card drawn after the roll is still drawn over it.
+ * The same, with the view's edge fade applied to every run that takes one. Order is kept -- a card
+ * drawn after the roll is still drawn over it. `area` is no longer read: a run is put together over
+ * the rows it covers.
  */
 void paintDrawListFaded(QPainter &painter, const DrawList &list, const DrawImageLookup &image, const ComposeView &view,
 			const QRect &area, QPointF origin = {});
