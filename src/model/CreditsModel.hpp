@@ -189,10 +189,7 @@ struct SectionShape {
 	/* Places one or more logo images. */
 	bool usesLogos() const;
 	/* Holds a list of entries rather than a single line. */
-	bool usesEntries() const
-	{
-		return isList() || kind == SectionKind::Bridged || kind == SectionKind::Table;
-	}
+	bool usesEntries() const { return isList() || kind == SectionKind::Bridged || kind == SectionKind::Table; }
 	/* Spreads its entries over a configurable number of columns. */
 	bool usesColumns() const { return isList() && multiColumn; }
 	/*
@@ -474,27 +471,50 @@ struct Variable {
 };
 
 /*
- * Marks the model leaves in text for the renderer once markup has been read: a toggle for bold, one
- * for italic, and a pair around the name of a built-in icon. Private-use code points, so nothing a
- * user types collides with them.
+ * One stretch of a text set apart from the rest: bold, italic, or -- over the single placeholder
+ * character that holds its place -- a built-in icon drawn in the line.
  */
-constexpr QChar kMarkBold(0xE000);
-constexpr QChar kMarkItalic(0xE001);
-constexpr QChar kMarkIconOpen(0xE002);
-constexpr QChar kMarkIconClose(0xE003);
+struct TextRun {
+	int start = 0;
+	int length = 0;
+	bool bold = false;
+	bool italic = false;
+	QString icon;
+
+	bool operator==(const TextRun &other) const = default;
+};
+
+/*
+ * A text as it is set: what it reads as, and the runs laid over it. This is what markup means, and
+ * the only thing the renderer is given -- how a run was typed stays in the model.
+ */
+struct RichText {
+	QString text;
+	QVector<TextRun> runs;
+
+	/* The words alone, with the icons' placeholders taken out: for sorting and for comparing. */
+	QString plain() const;
+};
 
 /* What a built-in icon is called as a logo path: `icon:twitch`. */
 inline const QString kIconScheme = QStringLiteral("icon:");
 
 /*
- * `text` with its markup read: `{name}` replaced by the variable's value (an unknown name is left
- * as typed), `**bold**`, `*italic*` and `{icon:name}` turned into the marks above. A backslash
- * keeps the character after it literal. `marks` off expands variables and nothing else.
+ * Markup is `**bold**`, `*italic*` and `{icon:name}`, with a backslash keeping the `\\`, `{` or `*`
+ * after it literal. A star with a space on the wrong side is a star, and emphasis never closed was
+ * never emphasis.
  */
-QString expandMarkup(const QString &text, const QVector<Variable> &variables, bool marks = true);
+RichText parseMarkup(const QString &markup);
 
-/* `text` with the marks taken out again -- what it reads as, for sorting and for comparing. */
-QString withoutMarks(const QString &text);
+/* `text` written so that markup reads it back as exactly itself. */
+QString escapeMarkup(const QString &text);
+
+/*
+ * `text` with each `{name}` replaced by the variable's value; an unknown name is left as typed.
+ * With `asMarkup` the result is still markup, and a value is escaped so that it reads as itself
+ * whatever it holds; without, escapes are resolved and the result is plain text.
+ */
+QString expandVariables(const QString &text, const QVector<Variable> &variables, bool asMarkup = true);
 
 /* A roll's custom variables as its settings hold them, for a caller that wants nothing else of it. */
 QVector<Variable> loadVariables(obs_data_t *settings);

@@ -335,65 +335,147 @@ TextCase textCaseFromId(const char *id, TextCase fallback)
 	return enumFromId(kTextCaseIds, id, fallback);
 }
 
-QString expandMarkup(const QString &text, const QVector<Variable> &variables, bool marks)
+namespace {
+
+/* The characters a backslash makes literal. */
+bool escapable(QChar c)
+{
+	return c == QLatin1Char('\\') || c == QLatin1Char('{') || c == QLatin1Char('*');
+}
+
+} // namespace
+
+QString escapeMarkup(const QString &text)
 {
 	QString out;
 	out.reserve(text.size());
-	bool open[2] = {false, false};
+	for (const QChar c : text) {
+		if (escapable(c))
+			out += QLatin1Char('\\');
+		out += c;
+	}
+	return out;
+}
+
+QString expandVariables(const QString &text, const QVector<Variable> &variables, bool asMarkup)
+{
+	QString out;
+	out.reserve(text.size());
 	const int size = text.size();
 
 	for (int i = 0; i < size; ++i) {
 		const QChar c = text.at(i);
 
-		if (c == QLatin1Char('\\') && i + 1 < size && QStringLiteral("\\{*").contains(text.at(i + 1))) {
+		if (c == QLatin1Char('\\') && i + 1 < size && escapable(text.at(i + 1))) {
+			if (asMarkup)
+				out += c;
 			out += text.at(++i);
 			continue;
 		}
 
 		const int close = c == QLatin1Char('{') ? text.indexOf(QLatin1Char('}'), i) : -1;
-		if (close > i) {
-			const QString name = text.mid(i + 1, close - i - 1).trimmed();
-			if (name.startsWith(kIconScheme)) {
-				if (marks && name.size() > kIconScheme.size()) {
-					out += kMarkIconOpen + name.mid(kIconScheme.size()) + kMarkIconClose;
-					i = close;
-					continue;
-				}
-			} else {
-				const auto found =
-					std::find_if(variables.begin(), variables.end(), [&](const Variable &variable) {
-						return variable.name.compare(name, Qt::CaseInsensitive) == 0;
-					});
-				if (found != variables.end()) {
-					out += found->value;
-					i = close;
-					continue;
-				}
-			}
+		const QString name = close > i ? text.mid(i + 1, close - i - 1).trimmed() : QString();
+		const auto found =
+			name.isEmpty() || name.startsWith(kIconScheme)
+				? variables.end()
+				: std::find_if(variables.begin(), variables.end(), [&](const Variable &variable) {
+					  return variable.name.compare(name, Qt::CaseInsensitive) == 0;
+				  });
+		if (found != variables.end()) {
+			out += asMarkup ? escapeMarkup(found->value) : found->value;
+			i = close;
+		} else {
+			out += c;
+		}
+	}
+	return out;
+}
+
+RichText parseMarkup(const QString &markup)
+{
+	/* A toggle (italic 0, bold 1) or an icon (2), and where in the text it falls. */
+	struct Mark {
+		int at;
+		int kind;
+		QString icon;
+	};
+	RichText out;
+	QVector<Mark> marks;
+	bool open[2] = {false, false};
+	const int size = markup.size();
+	out.text.reserve(size);
+
+	for (int i = 0; i < size; ++i) {
+		const QChar c = markup.at(i);
+
+		if (c == QLatin1Char('\\') && i + 1 < size && escapable(markup.at(i + 1))) {
+			out.text += markup.at(++i);
+			continue;
 		}
 
-		if (marks && c == QLatin1Char('*')) {
-			/* Two stars toggle bold and one italic; a star with a space on the wrong side is a star. */
-			const int bold = i + 1 < size && text.at(i + 1) == c ? 1 : 0;
+		const int close = c == QLatin1Char('{') ? markup.indexOf(QLatin1Char('}'), i) : -1;
+		const QString name = close > i ? markup.mid(i + 1, close - i - 1).trimmed() : QString();
+		if (name.startsWith(kIconScheme) && name.size() > kIconScheme.size()) {
+			marks.append({static_cast<int>(out.text.size()), 2, name.mid(kIconScheme.size())});
+			out.text += QChar(QChar::ObjectReplacementCharacter);
+			i = close;
+			continue;
+		}
+
+		if (c == QLatin1Char('*')) {
+			const int bold = i + 1 < size && markup.at(i + 1) == c ? 1 : 0;
 			const int length = bold + 1;
-			const bool fits = open[bold] ? (i > 0 && !text.at(i - 1).isSpace())
-						     : (i + length < size && !text.at(i + length).isSpace());
+			const bool fits = open[bold] ? (i > 0 && !markup.at(i - 1).isSpace())
+						     : (i + length < size && !markup.at(i + length).isSpace());
 			if (fits) {
-				out += bold ? kMarkBold : kMarkItalic;
+				marks.append({static_cast<int>(out.text.size()), bold, {}});
 				open[bold] = !open[bold];
 				i += bold;
 				continue;
 			}
 		}
 
-		out += c;
+		out.text += c;
 	}
 
 	/* A toggle never closed was never markup: its stars go back as they were typed. */
-	for (int bold = 0; bold < 2; ++bold) {
-		const int last = open[bold] ? out.lastIndexOf(bold ? kMarkBold : kMarkItalic) : -1;
-		if (last >= 0)
-			out.replace(last, 1, bold ? QStringLiteral("**") : QStringLiteral("*"));
+	for (int kind = 0; kind < 2; ++kind) {
+		if (!open[kind])
+			continue;
+		const auto last =
+			std::find_if(marks.rbegin(), marks.rend(), [&](const Mark &mark) { return mark.kind == kind; });
+		out.text.insert(last->at, QString(kind + 1, QLatin1Char('*')));
+		for (auto later = last.base(); later != marks.end(); ++later)
+			later->at += kind + 1;
+		marks.erase(std::next(last).base());
+	}
+
+	bool on[2] = {false, false};
+	int from = 0;
+	const auto closeRun = [&](int to) {
+		if ((on[0] || on[1]) && to > from)
+			out.runs.append({from, to - from, on[1], on[0], {}});
+		from = to;
+	};
+	for (const Mark &mark : std::as_const(marks)) {
+		closeRun(mark.at);
+		if (mark.kind == 2) {
+			out.runs.append({mark.at, 1, false, false, mark.icon});
+			from = mark.at + 1;
+		} else {
+			on[mark.kind] = !on[mark.kind];
+		}
+	}
+	closeRun(out.text.size());
+	return out;
+}
+
+QString RichText::plain() const
+{
+	QString out = text;
+	for (auto run = runs.rbegin(); run != runs.rend(); ++run) {
+		if (!run->icon.isEmpty())
+			out.remove(run->start, 1);
 	}
 	return out;
 }
@@ -419,20 +501,6 @@ void saveVariables(obs_data_t *settings, const QVector<Variable> &variables)
 			obs_data_set_string(item, "value", variable.value.toUtf8().constData());
 		},
 		&variables);
-}
-
-QString withoutMarks(const QString &text)
-{
-	QString out;
-	out.reserve(text.size());
-	bool icon = false;
-	for (const QChar c : text) {
-		if (c == kMarkIconOpen || c == kMarkIconClose)
-			icon = c == kMarkIconOpen;
-		else if (!icon && c != kMarkBold && c != kMarkItalic)
-			out += c;
-	}
-	return out;
 }
 
 const char *qrErrorCorrectionId(QrErrorCorrection level)
@@ -2226,9 +2294,15 @@ bool Document::setVariable(const QString &name, const QString &value)
 
 namespace {
 
+/* What a text of the resolved document reads as; see Document::resolved. */
+QString plainOf(const QString &markup)
+{
+	return parseMarkup(markup).plain();
+}
+
 bool isBlank(const QString &text)
 {
-	return withoutMarks(text).trimmed().isEmpty();
+	return plainOf(text).trimmed().isEmpty();
 }
 
 /* Whether a section has anything to show, for SectionCondition::HasContent. */
@@ -2270,8 +2344,7 @@ bool hasContent(const Section &section)
 /* What a list is sorted by. A surname sorts ahead of the rest of the name it ends. */
 QString sortKey(const Entry &entry, EntrySortKey key)
 {
-	const QString text =
-		withoutMarks(key == EntrySortKey::Secondary ? entry.secondaryText : entry.text).simplified();
+	const QString text = plainOf(key == EntrySortKey::Secondary ? entry.secondaryText : entry.text).simplified();
 	return key == EntrySortKey::LastWord ? text.section(QLatin1Char(' '), -1) + QLatin1Char(' ') + text : text;
 }
 
@@ -2283,7 +2356,7 @@ void arrangeEntries(Section &section)
 		for (const Entry &entry : std::as_const(section.entries)) {
 			QString key = entry.logo.path;
 			for (int column = 0; column < kStackLines + entry.extra.size(); ++column)
-				key += QChar(0x1f) + withoutMarks(entry.cell(column)).simplified().toCaseFolded();
+				key += QChar(0x1f) + plainOf(entry.cell(column)).simplified().toCaseFolded();
 			if (!seen.contains(key)) {
 				seen.insert(key);
 				kept.append(entry);
@@ -2318,13 +2391,19 @@ Document Document::resolved() const
 		for (Section &child : section.children)
 			walk(child);
 
-		if (markup) {
+		{
+			/*
+			 * Every text leaves here as markup, whichever way the roll is set: with markup on,
+			 * as typed with its variables filled in; with it off, escaped so that it reads as
+			 * exactly what was typed. The renderer then has one thing to read and no flag to ask.
+			 */
 			const auto read = [&](QString &text) {
-				text = expandMarkup(text, all);
+				text = markup ? expandVariables(text, all) : escapeMarkup(text);
 			};
 			read(section.text);
 			read(section.secondaryText);
-			section.qrText = expandMarkup(section.qrText, all, false);
+			if (markup)
+				section.qrText = expandVariables(section.qrText, all, false);
 			for (TableColumn &column : section.tableColumns)
 				read(column.header);
 			for (Entry &entry : section.entries) {

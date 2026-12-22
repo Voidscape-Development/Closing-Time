@@ -119,12 +119,12 @@ constexpr qreal kInlineIconScale = 1.25;
 constexpr qreal kInlineIconPad = 0.12;
 
 /*
- * A run of text as QTextLayout wants it, with the model's marks read out of it.
+ * A text as QTextLayout wants it, from the markup the resolved document holds.
  *
  * QTextLayout only breaks on explicit line separators, not on the plain newlines the user types, so
  * everything that lays a run out -- measuring or painting -- has to go through the same
- * substitution or the two disagree about line count. The same goes for the marks: a bold or italic
- * span becomes a format over its characters, and an icon becomes one placeholder letter spaced out
+ * substitution or the two disagree about line count. The same goes for its runs: a bold or italic
+ * run becomes a format over its characters, and an icon becomes one placeholder letter spaced out
  * to the icon's width and drawn in no color, which the painter then draws the icon over.
  */
 struct PreparedText {
@@ -144,57 +144,35 @@ qreal capHeightOf(const QFontMetricsF &metrics)
 	return metrics.capHeight() > 0.0 ? metrics.capHeight() : metrics.ascent() * 0.7;
 }
 
-PreparedText prepareText(const QString &text, const QFont &font)
+PreparedText prepareText(const QString &markup, const QFont &font)
 {
+	const RichText rich = parseMarkup(markup);
 	PreparedText out;
-	out.content.reserve(text.size());
+	out.content = rich.text;
+	out.content.replace(QLatin1Char('\n'), QChar(QChar::LineSeparator));
 
-	bool bold = false, italic = false;
-	int spanStart = 0;
-	const auto closeSpan = [&] {
-		if ((bold || italic) && out.content.size() > spanStart) {
-			QTextCharFormat format;
+	for (const TextRun &run : rich.runs) {
+		QTextCharFormat format;
+		if (run.icon.isEmpty()) {
 			/* A named face would outrank the weight and the slant asked for here. */
 			format.setFontStyleName(QString());
-			if (bold)
+			if (run.bold)
 				format.setFontWeight(QFont::Bold);
-			if (italic)
+			if (run.italic)
 				format.setFontItalic(true);
 			format.setFontCapitalization(font.capitalization());
-			out.formats.append({spanStart, static_cast<int>(out.content.size()) - spanStart, format});
-		}
-		spanStart = out.content.size();
-	};
-
-	for (int i = 0; i < text.size(); ++i) {
-		const QChar c = text.at(i);
-		if (c == kMarkBold || c == kMarkItalic) {
-			closeSpan();
-			(c == kMarkBold ? bold : italic) ^= true;
-		} else if (c == kMarkIconOpen) {
-			const int close = text.indexOf(kMarkIconClose, i);
-			if (close < 0)
-				continue;
-			closeSpan();
-
+		} else {
 			const QFontMetricsF metrics(font);
 			const qreal height = capHeightOf(metrics) * kInlineIconScale;
-			const QString name = text.mid(i + 1, close - i - 1);
-			QTextCharFormat format;
+			out.content[run.start] = QLatin1Char('x');
 			format.setForeground(QBrush(Qt::transparent));
 			format.setFontLetterSpacingType(QFont::AbsoluteSpacing);
-			format.setFontLetterSpacing(height * (iconAspect(name) + kInlineIconPad * 2.0) -
+			format.setFontLetterSpacing(height * (iconAspect(run.icon) + kInlineIconPad * 2.0) -
 						    metrics.horizontalAdvance(QLatin1Char('x')));
-			out.icons.append({static_cast<int>(out.content.size()), name});
-			out.formats.append({static_cast<int>(out.content.size()), 1, format});
-			out.content += QLatin1Char('x');
-			spanStart = out.content.size();
-			i = close;
-		} else {
-			out.content += c == QLatin1Char('\n') ? QChar(QChar::LineSeparator) : c;
+			out.icons.append({run.start, run.icon});
 		}
+		out.formats.append({run.start, run.length, format});
 	}
-	closeSpan();
 	return out;
 }
 
@@ -1338,7 +1316,7 @@ qreal naturalBridgeWidth(const Section &section, const TextStyle &style, BridgeA
 		return std::max(0.0, section.bridgeMinGap);
 
 	if (!bridgeTypeUsesArt(section.bridgeType))
-		return naturalTextWidth(section.bridge, style);
+		return naturalTextWidth(escapeMarkup(section.bridge), style); /* characters to repeat, never markup */
 
 	/* The gaps either end are part of what the art has to be given room for. */
 	const qreal tile = bridgeTileWidth(section, bridges);

@@ -175,16 +175,33 @@ CT_SUITE(markup_and_variables, "Text is read for variables, emphasis and icons")
 {
 	const QVector<Variable> variables = {{QStringLiteral("show"), QStringLiteral("Late Night")}};
 
-	checkEq(expandMarkup(QStringLiteral("Thanks from {show}!"), variables),
+	checkEq(expandVariables(QStringLiteral("Thanks from {show}!"), variables),
 		QStringLiteral("Thanks from Late Night!"), "a variable is replaced by its value");
-	checkEq(expandMarkup(QStringLiteral("{SHOW} {nothing}"), variables), QStringLiteral("Late Night {nothing}"),
+	checkEq(expandVariables(QStringLiteral("{SHOW} {nothing}"), variables), QStringLiteral("Late Night {nothing}"),
 		"whatever its case, and an unknown name is left as typed");
-	checkEq(expandMarkup(QStringLiteral("\\{show} 2 * 3 * 4"), variables), QStringLiteral("{show} 2 * 3 * 4"),
+	checkEq(parseMarkup(QStringLiteral("\\{show} 2 * 3 * 4")).text, QStringLiteral("{show} 2 * 3 * 4"),
 		"an escaped brace and a lone asterisk are text");
-	checkEq(withoutMarks(expandMarkup(QStringLiteral("a **bold** and *slanted* {icon:heart} word"), {})),
-		QStringLiteral("a bold and slanted  word"), "emphasis and icons leave only their words behind");
-	checkEq(expandMarkup(QStringLiteral("an *open star"), {}), QStringLiteral("an *open star"),
-		"emphasis never closed was never emphasis");
+	checkEq(expandVariables(QStringLiteral("\\{show} {show}"), variables, false),
+		QStringLiteral("{show} Late Night"), "and an escape is resolved where the result is not markup");
+
+	const RichText rich = parseMarkup(QStringLiteral("a **bold** and *slanted* {icon:heart} word"));
+	checkEq(rich.plain(), QStringLiteral("a bold and slanted  word"),
+		"emphasis and icons leave only their words behind");
+	check(rich.runs == QVector<TextRun>{{2, 4, true, false, {}},
+					    {11, 7, false, true, {}},
+					    {19, 1, false, false, QStringLiteral("heart")}},
+	      "and are runs over them: what is bold, what is italic, and where an icon sits");
+	check(parseMarkup(QStringLiteral("an *open star")).runs.isEmpty() &&
+		      parseMarkup(QStringLiteral("an *open star")).text == QStringLiteral("an *open star"),
+	      "emphasis never closed was never emphasis");
+
+	/* A value is text whatever it holds, and so is anything a private-use character might have meant. */
+	const QVector<Variable> starred = {{QStringLiteral("guest"), QStringLiteral("*NSYNC* {icon:heart}")}};
+	const RichText guest = parseMarkup(expandVariables(QStringLiteral("with {guest}"), starred));
+	check(guest.runs.isEmpty() && guest.text == QStringLiteral("with *NSYNC* {icon:heart}"),
+	      "a variable's value is never read as markup");
+	const QString glyphs = QString(QChar(0xE000)) + QChar(0xE002) + QStringLiteral("\\ * {");
+	checkEq(parseMarkup(escapeMarkup(glyphs)).text, glyphs, "and escaped text reads back as exactly itself");
 
 	/* Drawn: bold is wider than plain, and an icon takes room in the line. */
 	const auto widthOf = [](const QString &text, bool markup = true) {
