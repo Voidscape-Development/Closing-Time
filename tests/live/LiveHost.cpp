@@ -304,7 +304,8 @@ int main(int argc, char **argv)
 		QMouseEvent press(QEvent::MouseButtonPress, QPointF(at), preview.mapToGlobal(QPointF(at)),
 				  Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
 		QCoreApplication::sendEvent(&preview, &press);
-		check(clicked.count() == 1 && clicked.at(0).at(0).toInt() == 3, "a click selects the section under it");
+		check(clicked.count() == 1 && clicked.at(0).at(0).value<QVector<int>>() == QVector<int>{3},
+		      "a click selects the section under it");
 
 		/* An edit keeps every unchanged section's picture: the pane is never blank while it redraws. */
 		document.sections[1].text = QStringLiteral("Preview line one, edited");

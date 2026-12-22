@@ -69,24 +69,31 @@ constexpr SectionShape only(SectionKind kind)
  */
 const SectionTypeInfo kSectionTypes[] = {
 	{SectionType::Title, "title", "Title", heading(true, false, SectionLogo::None)},
-	{SectionType::TitleWithSubtitle, "title_with_subtitle", "Title w/ Subtitle", heading(true, true, SectionLogo::None)},
+	{SectionType::TitleWithSubtitle, "title_with_subtitle", "Title w/ Subtitle",
+	 heading(true, true, SectionLogo::None)},
 	{SectionType::TitleWithLogo, "title_with_logo", "Title w/ Logo", heading(true, false, SectionLogo::Beside)},
-	{SectionType::TitleWithSubtitleAndLogo, "title_with_subtitle_logo", "Title w/ Subtitle & Logo", heading(true, true, SectionLogo::Beside)},
+	{SectionType::TitleWithSubtitleAndLogo, "title_with_subtitle_logo", "Title w/ Subtitle & Logo",
+	 heading(true, true, SectionLogo::Beside)},
 	{SectionType::LogoTitle, "logo_title", "Logo Title", heading(true, false, SectionLogo::Only)},
 	{SectionType::Header, "header", "Header", heading(false, false, SectionLogo::None)},
-	{SectionType::HeaderWithSubtitle, "header_with_subtitle", "Header w/ Subtitle", heading(false, true, SectionLogo::None)},
+	{SectionType::HeaderWithSubtitle, "header_with_subtitle", "Header w/ Subtitle",
+	 heading(false, true, SectionLogo::None)},
 	{SectionType::HeaderWithLogo, "header_with_logo", "Header w/ Logo", heading(false, false, SectionLogo::Beside)},
-	{SectionType::HeaderWithSubtitleAndLogo, "header_with_subtitle_logo", "Header w/ Subtitle & Logo", heading(false, true, SectionLogo::Beside)},
+	{SectionType::HeaderWithSubtitleAndLogo, "header_with_subtitle_logo", "Header w/ Subtitle & Logo",
+	 heading(false, true, SectionLogo::Beside)},
 	{SectionType::LogoHeader, "logo_header", "Logo Header", heading(false, false, SectionLogo::Only)},
 	{SectionType::Bridged, "bridged", "Text to Text Bridged", only(SectionKind::Bridged)},
 	{SectionType::TextList, "text_list", "Text List", list(SectionListContent::Text, false)},
-	{SectionType::TitleSubtitleList, "title_subtitle_list", "Title and Subtitle List", list(SectionListContent::Pairs, false)},
+	{SectionType::TitleSubtitleList, "title_subtitle_list", "Title and Subtitle List",
+	 list(SectionListContent::Pairs, false)},
 	{SectionType::LogoList, "logo_list", "Logo List", list(SectionListContent::Logos, false)},
 	{SectionType::MultiTextList, "multi_text_list", "Multi-List of Text", list(SectionListContent::Text, true)},
-	{SectionType::MultiTitleSubtitleList, "multi_title_subtitle_list", "Title and Subtitle Multi-List", list(SectionListContent::Pairs, true)},
+	{SectionType::MultiTitleSubtitleList, "multi_title_subtitle_list", "Title and Subtitle Multi-List",
+	 list(SectionListContent::Pairs, true)},
 	{SectionType::MultiLogoList, "multi_logo_list", "Multi-List of Logos", list(SectionListContent::Logos, true)},
 	{SectionType::StackedList, "stacked_list", "Stacked List", list(SectionListContent::Stacks, false)},
-	{SectionType::MultiStackedList, "multi_stacked_list", "Stacked Multi-List", list(SectionListContent::Stacks, true)},
+	{SectionType::MultiStackedList, "multi_stacked_list", "Stacked Multi-List",
+	 list(SectionListContent::Stacks, true)},
 	{SectionType::CardList, "card_list", "Image Card List", list(SectionListContent::Cards, false)},
 	{SectionType::MultiCardList, "multi_card_list", "Image Card Multi-List", list(SectionListContent::Cards, true)},
 	{SectionType::IconList, "icon_list", "Icon List", list(SectionListContent::Icons, false)},
@@ -237,9 +244,8 @@ SectionType typeOf(const SectionShape &shape)
 
 	/* Every other name is its kind, and a list's is its kind, what it holds and whether it has columns. */
 	for (const auto &info : kSectionTypes) {
-		if (info.shape.kind == shape.kind &&
-		    (!shape.isList() ||
-		     (info.shape.content == shape.content && info.shape.multiColumn == shape.multiColumn)))
+		if (info.shape.kind == shape.kind && (!shape.isList() || (info.shape.content == shape.content &&
+									  info.shape.multiColumn == shape.multiColumn)))
 			return info.type;
 	}
 	return SectionType::Title;
@@ -1343,6 +1349,44 @@ void Section::clearBackground(BackgroundSlot slot)
 	}
 }
 
+namespace {
+
+bool is(const Section &section, SectionKind kind)
+{
+	return section.shape.kind == kind;
+}
+
+/* A heading with a logo beside its text, which is what the logo's side, gap and placement are about. */
+bool logoBeside(const Section &section)
+{
+	return section.shape.isHeading() && section.shape.logo == SectionLogo::Beside;
+}
+
+/* A leader is drawn by a bridged list, and by a heading whose logo is bridged across to it. */
+bool usesBridge(const Section &section)
+{
+	return is(section, SectionKind::Bridged) ||
+	       (logoBeside(section) && section.logoPlacement == LogoPlacement::Bridged);
+}
+
+/* An empty leader has nothing to repeat or stretch, whatever its fill is set to. */
+BridgeFill bridgeFillOf(const Section &section)
+{
+	return bridgeTypeIsEmpty(section.bridgeType) ? BridgeFill::Fixed : section.bridgeFill;
+}
+
+/* Everything but a sticky block and a marker has a box of its own to be sized and placed. */
+bool placeable(const Section &section)
+{
+	return !is(section, SectionKind::Sticky) && !section.shape.isMarker();
+}
+
+} // namespace
+
+/*
+ * Every plain setting, with the sections that have a use for it. Adding one is a line here, a
+ * member on Section, and -- for a row in the editor -- a widget bound to its key.
+ */
 const QVector<Field<Section>> &sectionFields()
 {
 	using S = Section;
@@ -1354,71 +1398,143 @@ const QVector<Field<Section>> &sectionFields()
 		value("secondary_text", &S::secondaryText),
 		value("visible", &S::visible),
 		object("logo", &S::logo),
-		choice("logo_side", &S::logoSide, logoSideId, logoSideFromId, 2),
-		choice("logo_placement", &S::logoPlacement, logoPlacementId, logoPlacementFromId, 3),
-		value("logo_gap", &S::logoGap),
+		choice("logo_side", &S::logoSide, logoSideId, logoSideFromId, 2).when([](const S &s) {
+			return logoBeside(s) || s.shape.usesIcons();
+		}),
+		choice("logo_placement", &S::logoPlacement, logoPlacementId, logoPlacementFromId, 3)
+			.when([](const S &s) { return logoBeside(s); }),
+		value("logo_gap", &S::logoGap).when([](const S &s) {
+			return logoBeside(s) || s.shape.usesCards() || s.shape.usesIcons() ||
+			       is(s, SectionKind::QrCode);
+		}),
 
-		choice("bridge_type", &S::bridgeType, bridgeTypeId, bridgeTypeFromId),
-		value("bridge", &S::bridge),
-		value("bridge_svg", &S::bridgeSvg),
-		value("bridge_thickness", &S::bridgeThickness),
-		value("bridge_offset", &S::bridgeOffset),
-		value("bridge_gap", &S::bridgeGap, 0.0, kAny),
-		value("bridge_min_gap", &S::bridgeMinGap, 0.0, kAny),
-		value("bridge_tint", &S::bridgeTint),
-		choice("bridge_fill", &S::bridgeFill, bridgeFillId, bridgeFillFromId, 3),
-		choice("bridge_sizing", &S::bridgeSizing, bridgeSizingId, bridgeSizingFromId, 2),
-		value("bridge_split", &S::bridgeSplit, 0.0, 1.0),
-		choice("bridge_row_align", &S::bridgeRowAlign, hAlignId, hAlignFromId, 3),
-		value("bridge_span_empty", &S::bridgeSpanEmpty),
-		value("row_subtitles", &S::rowSubtitles),
+		choice("bridge_type", &S::bridgeType, bridgeTypeId, bridgeTypeFromId).when([](const S &s) {
+			return usesBridge(s);
+		}),
+		value("bridge", &S::bridge).when([](const S &s) {
+			return usesBridge(s) && !bridgeTypeUsesArt(s.bridgeType) && !bridgeTypeIsEmpty(s.bridgeType);
+		}),
+		value("bridge_svg", &S::bridgeSvg).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesFile(s.bridgeType);
+		}),
+		value("bridge_thickness", &S::bridgeThickness).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesArt(s.bridgeType);
+		}),
+		value("bridge_offset", &S::bridgeOffset).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesArt(s.bridgeType);
+		}),
+		value("bridge_gap", &S::bridgeGap, 0.0, kAny).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesArt(s.bridgeType);
+		}),
+		value("bridge_min_gap", &S::bridgeMinGap, 0.0, kAny).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && bridgeTypeIsEmpty(s.bridgeType);
+		}),
+		value("bridge_tint", &S::bridgeTint).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesFile(s.bridgeType);
+		}),
+		choice("bridge_fill", &S::bridgeFill, bridgeFillId, bridgeFillFromId, 3).when([](const S &s) {
+			return usesBridge(s) && !bridgeTypeIsEmpty(s.bridgeType);
+		}),
+		choice("bridge_sizing", &S::bridgeSizing, bridgeSizingId, bridgeSizingFromId, 2).when([](const S &s) {
+			return is(s, SectionKind::Bridged);
+		}),
+		value("bridge_split", &S::bridgeSplit, 0.0, 1.0).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && s.bridgeSizing == BridgeSizing::Split;
+		}),
+		choice("bridge_row_align", &S::bridgeRowAlign, hAlignId, hAlignFromId, 3).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && s.bridgeSizing == BridgeSizing::Natural &&
+			       bridgeFillOf(s) == BridgeFill::Fixed;
+		}),
+		value("bridge_span_empty", &S::bridgeSpanEmpty).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && bridgeFillOf(s) != BridgeFill::Fixed;
+		}),
+		value("row_subtitles", &S::rowSubtitles).when([](const S &s) { return is(s, SectionKind::Bridged); }),
 
-		value("table_header", &S::tableHeader),
-		choice("entry_sort", &S::entrySort, entrySortId, entrySortFromId, 3),
-		choice("entry_sort_key", &S::entrySortKey, entrySortKeyId, entrySortKeyFromId, 3),
-		value("dedupe_entries", &S::dedupeEntries),
-		value("balance_columns", &S::balanceColumns),
+		value("table_header", &S::tableHeader).when([](const S &s) { return is(s, SectionKind::Table); }),
+		choice("entry_sort", &S::entrySort, entrySortId, entrySortFromId, 3).when([](const S &s) {
+			return s.shape.usesEntries();
+		}),
+		choice("entry_sort_key", &S::entrySortKey, entrySortKeyId, entrySortKeyFromId, 3).when([](const S &s) {
+			return s.shape.usesEntries() && s.entrySort != EntrySort::None;
+		}),
+		value("dedupe_entries", &S::dedupeEntries).when([](const S &s) { return s.shape.usesEntries(); }),
+		value("balance_columns", &S::balanceColumns).when([](const S &s) { return s.shape.usesColumns(); }),
 		value("import_source", &S::importSource),
 		value("import_header", &S::importHeader),
-		choice("cell_align", &S::cellAlign, stickyAnchorId, stickyAnchorFromId, 3),
-		choice("condition", &S::condition, sectionConditionId, sectionConditionFromId, 4),
-		value("condition_variable", &S::conditionVariable),
+		choice("cell_align", &S::cellAlign, stickyAnchorId, stickyAnchorFromId, 3).when([](const S &s) {
+			return is(s, SectionKind::Row);
+		}),
+		choice("condition", &S::condition, sectionConditionId, sectionConditionFromId, 4).when([](const S &s) {
+			return !s.shape.isMarker();
+		}),
+		value("condition_variable", &S::conditionVariable).when([](const S &s) {
+			return s.condition == SectionCondition::VariableSet ||
+			       s.condition == SectionCondition::VariableEmpty;
+		}),
 
-		value("columns", &S::columns, 1, kMany),
-		value("column_gap", &S::columnGap),
-		value("entry_gap", &S::entryGap, 0, kMany),
-		value("subtitle_gap", &S::subtitleGap, 0, kMany),
+		value("columns", &S::columns, 1, kMany).when([](const S &s) { return s.shape.isList(); }),
+		value("column_gap", &S::columnGap).when([](const S &s) {
+			return s.shape.usesColumns() || is(s, SectionKind::Table) || is(s, SectionKind::Row);
+		}),
+		value("entry_gap", &S::entryGap, 0, kMany).when([](const S &s) { return s.shape.usesEntries(); }),
+		value("subtitle_gap", &S::subtitleGap, 0, kMany).when([](const S &s) {
+			return sectionStacksSubtitles(s);
+		}),
 		value("subtitle_first", &S::subtitleFirst),
-		value("fill_across", &S::fillAcross),
+		value("fill_across", &S::fillAcross).when([](const S &s) { return s.shape.usesColumns(); }),
 		value("padding_top", &S::paddingTop),
 		value("padding_bottom", &S::paddingBottom),
 		value("margin_x", &S::marginX),
 		value("content_offset_x", &S::contentOffsetX),
-		value("indent_step", &S::indentStep),
-		value("section_width", &S::sectionWidth, 0.0, 1.0),
-		choice("section_align", &S::sectionAlign, hAlignId, hAlignFromId, 3),
-		value("spacer_height", &S::spacerHeight, 0, kMany),
-		value("paragraph_gap", &S::paragraphGap, 0, 4096),
-		value("justify_text", &S::justifyText),
+		value("indent_step", &S::indentStep).when([](const S &s) { return s.shape.usesEntries(); }),
+		value("section_width", &S::sectionWidth, 0.0, 1.0).when([](const S &s) { return placeable(s); }),
+		choice("section_align", &S::sectionAlign, hAlignId, hAlignFromId, 3).when([](const S &s) {
+			return placeable(s);
+		}),
+		value("spacer_height", &S::spacerHeight, 0, kMany).when([](const S &s) {
+			return is(s, SectionKind::Spacer);
+		}),
+		value("paragraph_gap", &S::paragraphGap, 0, 4096).when([](const S &s) {
+			return is(s, SectionKind::Paragraph);
+		}),
+		value("justify_text", &S::justifyText).when([](const S &s) { return is(s, SectionKind::Paragraph); }),
 
-		value("qr_text", &S::qrText),
-		value("qr_size", &S::qrSize, 21, 8192),
-		value("qr_quiet_zone", &S::qrQuietZone, 0, 16),
-		choice("qr_error_correction", &S::qrErrorCorrection, qrErrorCorrectionId, qrErrorCorrectionFromId, 4),
+		value("qr_text", &S::qrText).when([](const S &s) { return is(s, SectionKind::QrCode); }),
+		value("qr_size", &S::qrSize, 21, 8192).when([](const S &s) { return is(s, SectionKind::QrCode); }),
+		value("qr_quiet_zone", &S::qrQuietZone, 0, 16).when([](const S &s) {
+			return is(s, SectionKind::QrCode);
+		}),
+		choice("qr_error_correction", &S::qrErrorCorrection, qrErrorCorrectionId, qrErrorCorrectionFromId, 4)
+			.when([](const S &s) { return is(s, SectionKind::QrCode); }),
 		value("qr_foreground", &S::qrForeground),
-		value("qr_background", &S::qrBackground),
+		value("qr_background", &S::qrBackground).when([](const S &s) { return is(s, SectionKind::QrCode); }),
 		object("qr_design", &S::qrDesign),
-		value("icon_scale", &S::iconScale, 0.1, 10.0),
+		value("icon_scale", &S::iconScale, 0.1, 10.0).when([](const S &s) { return s.shape.usesIcons(); }),
 
-		choice("sticky_entrance", &S::stickyEntrance, stickyEntranceId, stickyEntranceFromId, 2),
-		value("sticky_fade_in", &S::stickyFadeIn, 0.0, kAny),
-		choice("sticky_anchor", &S::stickyAnchor, stickyAnchorId, stickyAnchorFromId, 3),
-		value("sticky_canvas_position", &S::stickyCanvasPosition, 0.0, 1.0),
-		value("sticky_offset", &S::stickyOffset),
-		value("sticky_hold", &S::stickyHold, 0.0, kAny),
-		value("sticky_hold_forever", &S::stickyHoldForever),
-		choice("sticky_release", &S::stickyRelease, stickyReleaseId, stickyReleaseFromId),
-		value("action_line", &S::actionLine, 0.0, 1.0),
+		choice("sticky_entrance", &S::stickyEntrance, stickyEntranceId, stickyEntranceFromId, 2)
+			.when([](const S &s) { return is(s, SectionKind::Sticky); }),
+		value("sticky_fade_in", &S::stickyFadeIn, 0.0, kAny).when([](const S &s) {
+			return is(s, SectionKind::Sticky) && stickyEntranceWaitsForRoll(s.stickyEntrance);
+		}),
+		choice("sticky_anchor", &S::stickyAnchor, stickyAnchorId, stickyAnchorFromId, 3).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		value("sticky_canvas_position", &S::stickyCanvasPosition, 0.0, 1.0).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		value("sticky_offset", &S::stickyOffset).when([](const S &s) { return is(s, SectionKind::Sticky); }),
+		value("sticky_hold", &S::stickyHold, 0.0, kAny).when([](const S &s) {
+			return is(s, SectionKind::Sticky) && !s.stickyHoldForever;
+		}),
+		value("sticky_hold_forever", &S::stickyHoldForever).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		choice("sticky_release", &S::stickyRelease, stickyReleaseId, stickyReleaseFromId).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		value("action_line", &S::actionLine, 0.0, 1.0).when([](const S &s) {
+			return is(s, SectionKind::Action);
+		}),
 
 		value("use_secondary_style", &S::useSecondaryStyle),
 		value("use_bridge_style", &S::useBridgeStyle),

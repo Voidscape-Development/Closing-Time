@@ -240,6 +240,16 @@ signals:
 private:
 	void applyTypeVisibility(SectionType type);
 
+	/* A row that is a plain widget over one field of the section's schema. */
+	struct BoundRow {
+		const Field<Section> *field;
+		QWidget *widget;
+	};
+	const QVector<BoundRow> &boundRows() const;
+	static void showBound(const BoundRow &row, const Section &source);
+	void readBound(Section *into) const;
+	mutable QVector<BoundRow> bound;
+
 	/*
 	 * Adds a row to whichever group is being built, and remembers which form owns it.
 	 *

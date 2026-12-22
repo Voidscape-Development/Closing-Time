@@ -1901,6 +1901,92 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 	connect(bridgeSvgBrowse, &QToolButton::clicked, this, &SectionEditor::browseForBridgeSvg);
 }
 
+/*
+ * The rows that are nothing but a widget over one of the section's fields. Showing a section,
+ * reading it back and deciding which rows apply are loops over this list and the schema it names
+ * (see sectionFields), so a plain setting is wired to the editor by the one line it has here.
+ */
+const QVector<SectionEditor::BoundRow> &SectionEditor::boundRows() const
+{
+	if (bound.isEmpty()) {
+		const QVector<QPair<const char *, QWidget *>> rows = {
+			{"logo_side", logoSide},
+			{"logo_placement", logoPlacement},
+			{"logo_gap", logoGap},
+			{"bridge_type", bridgeType},
+			{"bridge_tint", bridgeTint},
+			{"bridge_fill", bridgeFill},
+			{"bridge_sizing", bridgeSizing},
+			{"bridge_row_align", bridgeRowAlign},
+			{"bridge_span_empty", bridgeSpanEmpty},
+			{"row_subtitles", rowSubtitles},
+			{"table_header", tableHeader},
+			{"entry_sort", entrySort},
+			{"entry_sort_key", entrySortKey},
+			{"dedupe_entries", dedupeEntries},
+			{"balance_columns", balanceColumns},
+			{"cell_align", cellAlign},
+			{"condition", condition},
+			{"column_gap", columnGap},
+			{"entry_gap", entryGap},
+			{"subtitle_gap", subtitleGap},
+			{"padding_top", paddingTop},
+			{"padding_bottom", paddingBottom},
+			{"margin_x", marginX},
+			{"content_offset_x", contentOffsetX},
+			{"indent_step", indentStep},
+			{"section_align", sectionAlign},
+			{"spacer_height", spacerHeight},
+			{"paragraph_gap", paragraphGap},
+			{"justify_text", justifyText},
+			{"qr_size", qrSize},
+			{"qr_quiet_zone", qrQuietZone},
+			{"qr_error_correction", qrErrorCorrection},
+			{"icon_scale", iconScale},
+			{"sticky_entrance", stickyEntrance},
+			{"sticky_fade_in", stickyFadeIn},
+			{"sticky_anchor", stickyAnchor},
+			{"sticky_hold", stickyHold},
+			{"sticky_hold_forever", stickyHoldForever},
+			{"sticky_release", stickyRelease},
+		};
+		for (const auto &[key, widget] : rows)
+			bound.append(BoundRow{findField(sectionFields(), key), widget});
+	}
+	return bound;
+}
+
+void SectionEditor::showBound(const BoundRow &row, const Section &source)
+{
+	const QVariant value = row.field->get(source);
+	if (auto *spin = qobject_cast<QSpinBox *>(row.widget))
+		spin->setValue(value.toInt());
+	else if (auto *real = qobject_cast<QDoubleSpinBox *>(row.widget))
+		real->setValue(value.toDouble());
+	else if (auto *check = qobject_cast<QCheckBox *>(row.widget))
+		check->setChecked(value.toBool());
+	else if (auto *combo = qobject_cast<QComboBox *>(row.widget))
+		selectByData(combo, value.toInt());
+	else if (auto *line = qobject_cast<QLineEdit *>(row.widget))
+		line->setText(value.toString());
+}
+
+void SectionEditor::readBound(Section *into) const
+{
+	for (const BoundRow &row : boundRows()) {
+		if (auto *spin = qobject_cast<QSpinBox *>(row.widget))
+			row.field->set(*into, spin->value());
+		else if (auto *real = qobject_cast<QDoubleSpinBox *>(row.widget))
+			row.field->set(*into, real->value());
+		else if (auto *check = qobject_cast<QCheckBox *>(row.widget))
+			row.field->set(*into, check->isChecked());
+		else if (auto *combo = qobject_cast<QComboBox *>(row.widget))
+			row.field->set(*into, combo->currentData());
+		else if (auto *line = qobject_cast<QLineEdit *>(row.widget))
+			row.field->set(*into, line->text());
+	}
+}
+
 void SectionEditor::setSection(const Section &source)
 {
 	loading = true;
@@ -1935,23 +2021,15 @@ void SectionEditor::setSection(const Section &source)
 		logoAnimatedShadow->setChecked(playback.animatedShadow);
 	}
 	logoHeight->setValue(source.logo.maxHeight);
-	selectByData(logoPlacement, static_cast<int>(source.logoPlacement));
-	selectByData(logoSide, static_cast<int>(source.logoSide));
-	logoGap->setValue(source.logoGap);
-	selectByData(bridgeType, static_cast<int>(source.bridgeType));
+	for (const BoundRow &row : boundRows())
+		showBound(row, source);
 	bridgeEdit->setText(source.bridge);
 	bridgeSvgPath->setText(source.bridgeSvg);
 	bridgeThickness->setValue(qRound(source.bridgeThickness));
 	bridgeOffset->setValue(qRound(source.bridgeOffset));
 	bridgeGap->setValue(qRound(source.bridgeGap));
 	bridgeMinGap->setValue(qRound(source.bridgeMinGap));
-	bridgeTint->setChecked(source.bridgeTint);
-	selectByData(bridgeFill, static_cast<int>(source.bridgeFill));
-	selectByData(bridgeSizing, static_cast<int>(source.bridgeSizing));
 	bridgeSplit->setValue(qRound(source.bridgeSplit * 100.0));
-	selectByData(bridgeRowAlign, static_cast<int>(source.bridgeRowAlign));
-	bridgeSpanEmpty->setChecked(source.bridgeSpanEmpty);
-	rowSubtitles->setChecked(source.rowSubtitles);
 	/* Kept whatever the type, so a section switched away from a divider and back keeps its figure. */
 	dividerEditor->setDivider(source.divider);
 	/*
@@ -1960,10 +2038,7 @@ void SectionEditor::setSection(const Section &source)
 	 * once three columns wide and is now a plain one reads as one column, not as three.
 	 */
 	columns->setValue(source.shape.usesColumns() ? source.columns : 1);
-	columnGap->setValue(source.columnGap);
 	selectByData(fillOrder, source.fillAcross ? 1 : 0);
-	entryGap->setValue(source.entryGap);
-	selectByData(cellAlign, static_cast<int>(source.cellAlign));
 	QStringList headers, widths, aligns;
 	for (const TableColumn &column : source.tableColumns) {
 		headers.append(column.header);
@@ -1973,23 +2048,9 @@ void SectionEditor::setSection(const Section &source)
 	tableHeaders->setText(headers.join(QStringLiteral(", ")));
 	tableWidths->setText(widths.join(QStringLiteral(", ")));
 	tableAligns->setText(aligns.join(QStringLiteral(", ")));
-	tableHeader->setChecked(source.tableHeader);
-	selectByData(entrySort, static_cast<int>(source.entrySort));
-	selectByData(entrySortKey, static_cast<int>(source.entrySortKey));
-	dedupeEntries->setChecked(source.dedupeEntries);
-	balanceColumns->setChecked(source.balanceColumns);
-	selectByData(condition, static_cast<int>(source.condition));
 	conditionVariable->setText(source.conditionVariable);
-	indentStep->setValue(source.indentStep);
-	subtitleGap->setValue(source.subtitleGap);
 	selectByData(subtitleOrder, source.subtitleFirst ? 1 : 0);
-	spacerHeight->setValue(source.spacerHeight);
-	paragraphGap->setValue(source.paragraphGap);
-	justifyText->setChecked(source.justifyText);
 	qrTextEdit->setText(source.qrText);
-	qrSize->setValue(source.qrSize);
-	qrQuietZone->setValue(source.qrQuietZone);
-	selectByData(qrErrorCorrection, static_cast<int>(source.qrErrorCorrection));
 	qrForeground->setColor(source.qrForeground);
 	qrBackground->setColor(source.qrBackground);
 	{
@@ -2010,24 +2071,12 @@ void SectionEditor::setSection(const Section &source)
 		qrLogoClear->setChecked(design.logoClear);
 		refreshQrLook();
 	}
-	iconScale->setValue(source.iconScale);
 	actionLine->setValue(qRound(source.actionLine * 100.0));
 	actionList->setActions(source.actions);
-	selectByData(stickyEntrance, static_cast<int>(source.stickyEntrance));
-	stickyFadeIn->setValue(source.stickyFadeIn);
-	selectByData(stickyAnchor, static_cast<int>(source.stickyAnchor));
 	stickyCanvasPosition->setValue(qRound(source.stickyCanvasPosition * 100.0));
 	stickyOffset->setValue(qRound(source.stickyOffset));
-	stickyHold->setValue(source.stickyHold);
-	stickyHoldForever->setChecked(source.stickyHoldForever);
-	selectByData(stickyRelease, static_cast<int>(source.stickyRelease));
 
-	paddingTop->setValue(source.paddingTop);
-	paddingBottom->setValue(source.paddingBottom);
-	marginX->setValue(source.marginX);
-	contentOffsetX->setValue(source.contentOffsetX);
 	sectionWidth->setValue(std::clamp(qRound(source.sectionWidth * 100.0), 1, 100));
-	selectByData(sectionAlign, static_cast<int>(source.sectionAlign));
 
 	primaryStyle->setStyle(source.style);
 	secondaryStyle->setStyle(source.secondaryStyle);
@@ -2086,69 +2135,31 @@ Section SectionEditor::section() const
 	 */
 	const LogoPlayback playback = currentLogoPlayback();
 	result.logo.playback = playback;
-	result.logoPlacement = static_cast<LogoPlacement>(logoPlacement->currentData().toInt());
-	result.logoSide = static_cast<LogoSide>(logoSide->currentData().toInt());
-	result.logoGap = logoGap->value();
-	result.bridgeType = static_cast<BridgeType>(bridgeType->currentData().toInt());
+	readBound(&result);
 	result.bridge = bridgeEdit->text();
 	result.bridgeSvg = bridgeSvgPath->text();
 	result.bridgeThickness = bridgeThickness->value();
 	result.bridgeOffset = bridgeOffset->value();
 	result.bridgeGap = bridgeGap->value();
 	result.bridgeMinGap = bridgeMinGap->value();
-	result.bridgeTint = bridgeTint->isChecked();
-	result.bridgeFill = static_cast<BridgeFill>(bridgeFill->currentData().toInt());
-	result.bridgeSizing = static_cast<BridgeSizing>(bridgeSizing->currentData().toInt());
 	result.bridgeSplit = bridgeSplit->value() / 100.0;
-	result.bridgeRowAlign = static_cast<HAlign>(bridgeRowAlign->currentData().toInt());
-	result.bridgeSpanEmpty = bridgeSpanEmpty->isChecked();
-	result.rowSubtitles = rowSubtitles->isChecked();
 	result.divider = dividerEditor->divider();
 	result.columns = columns->value();
-	result.columnGap = columnGap->value();
 	result.fillAcross = fillOrder->currentData().toInt() == 1;
-	result.entryGap = entryGap->value();
-	result.cellAlign = static_cast<StickyAnchor>(cellAlign->currentData().toInt());
 	/* Kept as they were while the type is something else, like every other field a type does not show. */
 	if (result.type() == SectionType::Table)
 		result.tableColumns = typedTableColumns();
-	result.tableHeader = tableHeader->isChecked();
-	result.entrySort = static_cast<EntrySort>(entrySort->currentData().toInt());
-	result.entrySortKey = static_cast<EntrySortKey>(entrySortKey->currentData().toInt());
-	result.dedupeEntries = dedupeEntries->isChecked();
-	result.balanceColumns = balanceColumns->isChecked();
-	result.condition = static_cast<SectionCondition>(condition->currentData().toInt());
 	result.conditionVariable = conditionVariable->text().trimmed();
-	result.indentStep = indentStep->value();
-	result.subtitleGap = subtitleGap->value();
 	result.subtitleFirst = subtitleOrder->currentData().toInt() == 1;
-	result.spacerHeight = spacerHeight->value();
-	result.paragraphGap = paragraphGap->value();
-	result.justifyText = justifyText->isChecked();
 	result.qrText = qrTextEdit->text();
-	result.qrSize = qrSize->value();
-	result.qrQuietZone = qrQuietZone->value();
-	result.qrErrorCorrection = static_cast<QrErrorCorrection>(qrErrorCorrection->currentData().toInt());
 	result.qrForeground = qrForeground->color();
 	result.qrBackground = qrBackground->color();
 	result.qrDesign = currentQrDesign();
-	result.iconScale = iconScale->value();
 	result.actionLine = actionLine->value() / 100.0;
 	result.actions = actionList->actions();
-	result.stickyEntrance = static_cast<StickyEntrance>(stickyEntrance->currentData().toInt());
-	result.stickyFadeIn = stickyFadeIn->value();
-	result.stickyAnchor = static_cast<StickyAnchor>(stickyAnchor->currentData().toInt());
 	result.stickyCanvasPosition = stickyCanvasPosition->value() / 100.0;
 	result.stickyOffset = stickyOffset->value();
-	result.stickyHold = stickyHold->value();
-	result.stickyHoldForever = stickyHoldForever->isChecked();
-	result.stickyRelease = static_cast<StickyRelease>(stickyRelease->currentData().toInt());
-	result.paddingTop = paddingTop->value();
-	result.paddingBottom = paddingBottom->value();
-	result.marginX = marginX->value();
-	result.contentOffsetX = contentOffsetX->value();
 	result.sectionWidth = sectionWidth->value() / 100.0;
-	result.sectionAlign = static_cast<HAlign>(sectionAlign->currentData().toInt());
 	result.style = primaryStyle->style();
 	result.secondaryStyle = secondaryStyle->style();
 	result.bridgeStyle = bridgeStyle->style();
@@ -2530,21 +2541,22 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 */
 	setRowVisible(logoLoop->parentWidget(), false);
 	setRowVisible(logoAnimatedShadow, false);
-	setRowVisible(logoSide, logoBesideText || icons);
+	/* Every bound row asks the schema whether a section like this one has a use for it. */
+	Section state = current;
+	state.setType(type);
+	readBound(&state);
+	for (const BoundRow &row : boundRows()) {
+		if (row.field->uses)
+			setRowVisible(row.widget, row.field->uses(state));
+	}
 	/*
 	 * The gap between a picture and its words, whichever picture it is: a logo beside a heading, a
 	 * card's picture over its caption, an icon before its line, a code over its caption.
 	 */
-	setRowVisible(logoGap, logoBesideText || cards || icons || qrCode);
 	setRowLabel(logoGap, moduleText(cards    ? "Designer.CardGap"
 					: icons  ? "Designer.IconGap"
 					: qrCode ? "Designer.QrCaptionGap"
 						 : "Designer.LogoGap"));
-	setRowVisible(paragraphGap, paragraph);
-	setRowVisible(justifyText, paragraph);
-	setRowVisible(qrSize, qrCode);
-	setRowVisible(qrQuietZone, qrCode);
-	setRowVisible(qrErrorCorrection, qrCode);
 	const auto qrFillMode = static_cast<TextFill>(qrFill->currentData().toInt());
 	const bool qrLogo = !qrLogoPath->text().trimmed().isEmpty();
 	/* A gradient takes over from the single color, so only one of the two rows is offered. */
@@ -2568,16 +2580,12 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	qrErrorCorrection->setToolTip(
 		moduleText(qrLogo ? "Designer.QrErrorCorrection.Logo" : "Designer.QrErrorCorrection.Tip"));
 	setRowVisible(qrBackground, qrCode);
-	setRowVisible(iconScale, icons);
 	const bool bridged = type == SectionType::Bridged;
 	/*
 	 * The fill the row will really be laid out with, not the one the combo happens to hold: an
 	 * empty bridge is always Fixed, and the rows below that turn on the distinction have to
 	 * agree with the renderer about which mode is in force or they show settings that do nothing.
 	 */
-	const auto fill = bridgeTypeIsEmpty(static_cast<BridgeType>(bridgeType->currentData().toInt()))
-				  ? BridgeFill::Fixed
-				  : static_cast<BridgeFill>(bridgeFill->currentData().toInt());
 	const auto sizing = static_cast<BridgeSizing>(bridgeSizing->currentData().toInt());
 	const auto placement = static_cast<LogoPlacement>(logoPlacement->currentData().toInt());
 
@@ -2596,8 +2604,6 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 */
 	const bool emptyBridge = usesBridge && bridgeTypeIsEmpty(bridgeArt);
 
-	setRowVisible(logoPlacement, logoBesideText);
-	setRowVisible(bridgeType, usesBridge);
 	setRowVisible(bridgeEdit, usesBridge && !drawnArt && !emptyBridge);
 	setRowVisible(bridgeSvgPath->parentWidget(), artFromFile);
 	setRowVisible(bridgeThickness, drawnArt);
@@ -2606,20 +2612,14 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	/* Only a Bridged section reserves the gap between two columns; a logo row spans what is left. */
 	setRowVisible(bridgeMinGap, emptyBridge && bridged);
 	/* The built-in tiles are drawn white to be tinted; only a user's file has colors to keep. */
-	setRowVisible(bridgeTint, artFromFile);
-	setRowVisible(bridgeFill, usesBridge && !emptyBridge);
 	/* Column sizing and row placement describe two texts, so they stay with that type. */
-	setRowVisible(bridgeSizing, bridged);
 	/* The split is the tab stop; with Natural sizing the text decides where things land. */
 	setRowVisible(bridgeSplit, bridged && sizing == BridgeSizing::Split);
 	/*
 	 * Only a fixed bridge with natural columns can leave a row narrower than the section.
 	 * Every other combination fills the width, so there is nothing left to align.
 	 */
-	setRowVisible(bridgeRowAlign, bridged && sizing == BridgeSizing::Natural && fill == BridgeFill::Fixed);
 	/* A fixed bridge has nothing to run into the space an empty column would free. */
-	setRowVisible(bridgeSpanEmpty, bridged && fill != BridgeFill::Fixed);
-	setRowVisible(rowSubtitles, bridged);
 
 	/*
 	 * The two subtitle styles show only while the row actually draws subtitles. They are read
@@ -2658,24 +2658,14 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 */
 	setRowVisible(columns, list);
 	const bool table = type == SectionType::Table;
-	const bool sideBySide = type == SectionType::Row;
-	setRowVisible(columnGap, hasColumns || table || sideBySide);
 	setRowVisible(fillOrder, hasColumns);
-	setRowVisible(entryGap, hasEntries);
-	setRowVisible(cellAlign, sideBySide);
 	for (QWidget *field : {static_cast<QWidget *>(tableHeaders), static_cast<QWidget *>(tableWidths),
 			       static_cast<QWidget *>(tableAligns), static_cast<QWidget *>(tableHeader)})
 		setRowVisible(field, table);
-	setRowVisible(entrySort, hasEntries);
-	setRowVisible(entrySortKey, hasEntries && entrySort->currentData().toInt() != 0);
-	setRowVisible(dedupeEntries, hasEntries);
-	setRowVisible(balanceColumns, hasColumns);
 	const auto when = static_cast<SectionCondition>(condition->currentData().toInt());
-	setRowVisible(condition, type != SectionType::Action && type != SectionType::PageBreak);
 	setRowVisible(conditionVariable,
 		      when == SectionCondition::VariableSet || when == SectionCondition::VariableEmpty);
 	/* A step with no row to step is a setting for nothing: the tabs live in the entry table. */
-	setRowVisible(indentStep, hasEntries);
 	/*
 	 * The pair's own two settings apply wherever anything is really stacked, which for a bridged
 	 * row is a choice rather than a property of the type -- so this asks about the section
@@ -2684,11 +2674,9 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 */
 	const bool hasSubtitles = sectionUsesSubtitles(type);
 	const bool stacksSubtitles = hasSubtitles || (bridged && rowSubtitles->isChecked());
-	setRowVisible(subtitleGap, stacksSubtitles);
 	setRowLabel(subtitleGap, moduleText(stacks ? "Designer.LineGap" : "Designer.SubtitleGap"));
 	/* A stack's lines are drawn in the order they are typed; there is no pair to flip. */
 	setRowVisible(subtitleOrder, stacksSubtitles && !stacks);
-	setRowVisible(spacerHeight, type == SectionType::Spacer);
 
 	/*
 	 * A sticky block spans the canvas and lets the sections inside it place themselves, so the
@@ -2710,7 +2698,6 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	spacing->setContentText(placeable ? moduleText("Designer.Spacing.Content").arg(sectionWidth->value())
 					  : moduleText("Designer.Spacing.Block"));
 	setRowVisible(sectionWidth, placeable);
-	setRowVisible(sectionAlign, placeable);
 
 	/*
 	 * The sticky block's rows. The hold is hidden outright while the block holds for ever, since
@@ -2719,17 +2706,10 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 */
 	const bool sticky = type == SectionType::StickyBlock;
 	const auto release = static_cast<StickyRelease>(stickyRelease->currentData().toInt());
-	const auto entrance = static_cast<StickyEntrance>(stickyEntrance->currentData().toInt());
 
-	setRowVisible(stickyEntrance, sticky);
 	/* A block that arrives with the roll is already on screen by the time it pins: nothing to fade. */
-	setRowVisible(stickyFadeIn, sticky && stickyEntranceWaitsForRoll(entrance));
-	setRowVisible(stickyAnchor, sticky);
 	setRowVisible(stickyCanvasPosition, sticky);
 	setRowVisible(stickyOffset, sticky);
-	setRowVisible(stickyHold, sticky && !stickyHoldForever->isChecked());
-	setRowVisible(stickyHoldForever, sticky);
-	setRowVisible(stickyRelease, sticky);
 	setRowVisible(stickyForeverWarning,
 		      sticky && stickyHoldForever->isChecked() && stickyReleaseEndsAtHold(release));
 
