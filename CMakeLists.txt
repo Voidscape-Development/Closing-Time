@@ -146,6 +146,8 @@ target_sources(
     src/ui/PreviewWidget.hpp
     src/ui/SectionEditor.cpp
     src/ui/SectionEditor.hpp
+    src/ui/SectionTreeModel.cpp
+    src/ui/SectionTreeModel.hpp
     src/ui/StyleControls.cpp
     src/ui/StyleControls.hpp
     src/ui/StyleLibraryDialog.cpp

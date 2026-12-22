@@ -28,13 +28,11 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
-#include <QDropEvent>
 #include <QFontDatabase>
 #include <QKeyEvent>
 #include <QLocale>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QShortcut>
 #include <QStyle>
@@ -49,11 +47,11 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QHash>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QSortFilterProxyModel>
 #include <QSplitter>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -103,50 +101,20 @@ constexpr int kLibraryWriteDebounceMs = 400;
 /* Milliseconds of quiet before a run of small edits becomes its own undo step. */
 constexpr int kEditBurstMs = 900;
 
-/*
- * What a row of the section list carries, beside its display text.
- *
- * Set on the row of a sticky block that has children, and read by the list to tell a click on the
- * fold arrow from a click on the row. The list has to answer that itself -- a press is where a
- * drag starts, so there is nothing later to ask.
- */
-constexpr int kBlockRowRole = Qt::UserRole + 1;
-/* The section's type, which picks its badge. */
-constexpr int kTypeRole = Qt::UserRole + 2;
-/* The row's second line: "Bridged · 6 rows". */
-constexpr int kDetailRole = Qt::UserRole + 3;
-/* Whether the section is in the roll. */
-constexpr int kVisibleRole = Qt::UserRole + 4;
-/* 0 for a section of the roll, 1 for one inside a sticky block. */
-constexpr int kDepthRole = Qt::UserRole + 5;
-/* Spacers and Actions, which take no words and are drawn as thin markers between the rest. */
-constexpr int kMarkerRole = Qt::UserRole + 6;
-/* 0 when the row does not fold, 1 when its block is open, 2 when it is folded. */
-constexpr int kFoldRole = Qt::UserRole + 7;
-/* The section's own name, which is empty when it names itself; what an in-place rename starts from. */
-constexpr int kLabelRole = Qt::UserRole + 8;
-/* True on the last child of a block, whose guide line stops at its own row. */
-constexpr int kLastChildRole = Qt::UserRole + 9;
-
 /* Where each part of a row sits. Shared by the painting and by the list's own hit tests. */
 struct RowGeometry {
-	QRect fold;
 	QRect badge;
 	QRect text;
 	QRect eye;
 };
 
-constexpr int kRowFoldWidth = 14;
-constexpr int kRowIndent = 18;
 constexpr int kRowEyeWidth = 22;
 
-RowGeometry rowGeometry(const QRect &row, int depth, bool marker)
+/* `row` is what the tree hands a row once it has indented it and drawn its fold arrow. */
+RowGeometry rowGeometry(const QRect &row, bool marker)
 {
 	RowGeometry geometry;
-	int x = row.left() + 4 + depth * kRowIndent;
-
-	geometry.fold = QRect(x, row.top(), kRowFoldWidth, row.height());
-	x += kRowFoldWidth;
+	int x = row.left() + 4;
 
 	const int badge = marker ? 16 : 22;
 	geometry.badge = QRect(x + (22 - badge) / 2, row.center().y() - badge / 2, badge, badge);
@@ -160,21 +128,21 @@ RowGeometry rowGeometry(const QRect &row, int depth, bool marker)
 /*
  * Draws a row of the section list: the section's badge, its name over a line of detail, and the
  * eye that shows or hides it. Spacers and Actions are thin rows with a dashed rule, read as
- * events in the roll rather than as content. A block's children hang off a guide line.
+ * events in the roll rather than as content.
  *
  * Also the in-place editor for a rename, which reports through `onRename` rather than writing the
- * model: the document is what holds the name, and the list is only ever rebuilt from it.
+ * model: the document is what holds the name, and the dialog is what takes the undo step.
  */
 class SectionRowDelegate : public QStyledItemDelegate {
 public:
 	using QStyledItemDelegate::QStyledItemDelegate;
 
-	std::function<void(int row, const QString &name)> onRename;
+	std::function<void(const QModelIndex &row, const QString &name)> onRename;
 
 	QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
 	{
 		const QFontMetrics metrics(option.font);
-		if (index.data(kMarkerRole).toBool())
+		if (index.data(SectionTreeModel::MarkerRole).toBool())
 			return QSize(160, std::max(24, metrics.height() + 8));
 		return QSize(160, std::max(40, metrics.height() * 2 + 10));
 	}
@@ -187,11 +155,10 @@ public:
 		const QPalette &palette = option.palette;
 		const bool selected = option.state & QStyle::State_Selected;
 		const bool hovered = option.state & QStyle::State_MouseOver;
-		const bool visible = index.data(kVisibleRole).toBool();
-		const bool marker = index.data(kMarkerRole).toBool();
-		const int depth = index.data(kDepthRole).toInt();
+		const bool visible = index.data(SectionTreeModel::VisibleRole).toBool();
+		const bool marker = index.data(SectionTreeModel::MarkerRole).toBool();
 		const QRect row = option.rect.adjusted(2, 1, -2, -1);
-		const RowGeometry geometry = rowGeometry(row, depth, marker);
+		const RowGeometry geometry = rowGeometry(row, marker);
 
 		if (selected) {
 			QColor fill = palette.color(QPalette::Highlight);
@@ -209,40 +176,12 @@ public:
 		QColor dim = text;
 		dim.setAlphaF(0.6f);
 
-		/* A child's guide line, down from its block's badge and across to its own. */
-		if (depth > 0) {
-			const int x = row.left() + 4 + (depth - 1) * kRowIndent + kRowFoldWidth + 11;
-			QColor guide = palette.color(QPalette::Mid);
-			painter->setPen(QPen(guide, 1));
-			const bool last = index.data(kLastChildRole).toBool();
-			painter->drawLine(QPointF(x + 0.5, option.rect.top()),
-					  QPointF(x + 0.5, last ? row.center().y() : option.rect.bottom() + 1));
-			painter->drawLine(QPointF(x + 0.5, row.center().y() + 0.5),
-					  QPointF(geometry.badge.left() - 3, row.center().y() + 0.5));
-		}
-
-		const int fold = index.data(kFoldRole).toInt();
-		if (fold != 0) {
-			const QPointF c = QRectF(geometry.fold).center();
-			QPainterPath arrow;
-			if (fold == 1) {
-				arrow.moveTo(c.x() - 4, c.y() - 2);
-				arrow.lineTo(c.x() + 4, c.y() - 2);
-				arrow.lineTo(c.x(), c.y() + 3);
-			} else {
-				arrow.moveTo(c.x() - 2, c.y() - 4);
-				arrow.lineTo(c.x() + 3, c.y());
-				arrow.lineTo(c.x() - 2, c.y() + 4);
-			}
-			arrow.closeSubpath();
-			painter->fillPath(arrow, dim);
-		}
-
 		painter->setOpacity(visible ? 1.0 : 0.45);
-		paintTypeBadge(*painter, geometry.badge, static_cast<SectionType>(index.data(kTypeRole).toInt()));
+		paintTypeBadge(*painter, geometry.badge,
+			       static_cast<SectionType>(index.data(SectionTreeModel::TypeRole).toInt()));
 
 		const QString name = index.data(Qt::DisplayRole).toString();
-		const QString detail = visible ? index.data(kDetailRole).toString()
+		const QString detail = visible ? index.data(SectionTreeModel::DetailRole).toString()
 					       : moduleText("Designer.Detail.Hidden");
 		const QFontMetrics metrics(option.font);
 
@@ -299,23 +238,21 @@ public:
 	void setEditorData(QWidget *editor, const QModelIndex &index) const override
 	{
 		auto *edit = static_cast<QLineEdit *>(editor);
-		const QString label = index.data(kLabelRole).toString();
-		edit->setText(label.isEmpty() ? index.data(Qt::DisplayRole).toString() : label);
+		edit->setText(index.data(Qt::EditRole).toString());
 		edit->selectAll();
 	}
 
 	void setModelData(QWidget *editor, QAbstractItemModel *, const QModelIndex &index) const override
 	{
 		if (onRename)
-			onRename(index.row(), static_cast<QLineEdit *>(editor)->text());
+			onRename(index, static_cast<QLineEdit *>(editor)->text());
 	}
 
 	void updateEditorGeometry(QWidget *editor, const QStyleOptionViewItem &option,
 				  const QModelIndex &index) const override
 	{
 		const RowGeometry geometry = rowGeometry(option.rect.adjusted(2, 1, -2, -1),
-							 index.data(kDepthRole).toInt(),
-							 index.data(kMarkerRole).toBool());
+							 index.data(SectionTreeModel::MarkerRole).toBool());
 		/* Over the whole of the name and its second line, so nothing of the row shows round it. */
 		const QRect row = option.rect.adjusted(2, 3, -2, -3);
 		editor->setGeometry(geometry.text.left() - 3, row.top(),
@@ -717,73 +654,40 @@ void closeDesignerFor(obs_source_t *source)
 		source, false);
 }
 
-SectionListWidget::SectionListWidget(QWidget *parent) : QListWidget(parent)
+SectionTreeView::SectionTreeView(QWidget *parent) : QTreeView(parent)
 {
+	setHeaderHidden(true);
+	setIndentation(18);
 	setDragDropMode(QAbstractItemView::InternalMove);
 	setDefaultDropAction(Qt::MoveAction);
 	setDropIndicatorShown(true);
 	setSelectionMode(QAbstractItemView::SingleSelection);
-	/* A row is renamed where it is read: double-click it, or F2. */
+	/* A row is renamed where it is read: double-click it, or F2. Which leaves folding to the arrow. */
 	setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+	setExpandsOnDoubleClick(false);
 	setMouseTracking(true);
 	viewport()->setAttribute(Qt::WA_Hover);
 	setFrameShape(QFrame::NoFrame);
-	setSpacing(1);
 }
 
-void SectionListWidget::mousePressEvent(QMouseEvent *event)
+void SectionTreeView::mousePressEvent(QMouseEvent *event)
 {
 	/*
-	 * A press on a row's eye or a block's fold arrow does that and nothing else: it does not
-	 * select the row, and it does not start a drag. Answered here rather than on release because a
-	 * press is where the drag machinery starts from, and a fold that only happened when nothing was
-	 * dragged would be a fold that sometimes did not happen.
+	 * A press on a row's eye does that and nothing else: it does not select the row, and it does
+	 * not start a drag. Answered here rather than on release because a press is where the drag
+	 * machinery starts from.
 	 */
-	const QModelIndex index = indexAt(event->position().toPoint());
+	const QPoint at = event->position().toPoint();
+	const QModelIndex index = indexAt(at);
 
-	if (event->button() == Qt::LeftButton && index.isValid()) {
-		const RowGeometry geometry = rowGeometry(visualRect(index).adjusted(2, 1, -2, -1),
-							 index.data(kDepthRole).toInt(),
-							 index.data(kMarkerRole).toBool());
-		const QPoint at = event->position().toPoint();
-
-		if (geometry.eye.contains(at)) {
-			emit visibilityToggled(index.row());
-			return;
-		}
-
-		if (index.data(kBlockRowRole).toBool() && geometry.fold.adjusted(-4, 0, 4, 0).contains(at)) {
-			emit blockFoldToggled(index.row());
-			return;
-		}
+	if (event->button() == Qt::LeftButton && index.isValid() &&
+	    rowGeometry(visualRect(index).adjusted(2, 1, -2, -1), index.data(SectionTreeModel::MarkerRole).toBool())
+		    .eye.contains(at)) {
+		emit visibilityToggled(index);
+		return;
 	}
 
-	QListWidget::mousePressEvent(event);
-}
-
-void SectionListWidget::dropEvent(QDropEvent *event)
-{
-	const int from = currentRow();
-
-	int to = indexAt(event->position().toPoint()).row();
-	if (to < 0)
-		to = count();
-	else if (dropIndicatorPosition() == QAbstractItemView::BelowItem)
-		++to;
-
-	/*
-	 * QListWidget is left out of it entirely. The base implementation would move the item
-	 * itself, and the drag machinery would then remove the original row on a MoveAction,
-	 * both of which fight the rebuild that follows from the document.
-	 */
-	event->setDropAction(Qt::IgnoreAction);
-	event->accept();
-
-	/* Dropping either side of where it already is changes nothing. */
-	if (from < 0 || to == from || to == from + 1)
-		return;
-
-	emit rowMoved(from, to > from ? to - 1 : to);
+	QTreeView::mousePressEvent(event);
 }
 
 DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(parent)
@@ -948,11 +852,41 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	filterEdit->setClearButtonEnabled(true);
 	listLayout->addWidget(filterEdit);
 
-	sectionList = new SectionListWidget(listPane);
+	sectionModel = new SectionTreeModel(&document, this);
+	sectionModel->describe = [](const Section &section) {
+		QString detail = describeSection(section);
+		/* An unnamed spacer already says its height in the name it gives itself. */
+		if (section.type == SectionType::Spacer && section.label.isEmpty())
+			detail.clear();
+		/* A container says how many sections it holds, which a folded row cannot show for itself. */
+		if (sectionHoldsSections(section.type))
+			detail = moduleText("Designer.Detail.Holding").arg(detail).arg(section.children.size());
+		return detail;
+	};
+	/* A move is the one edit the list makes itself -- a drop, or the move actions -- so its undo step is taken from in there. */
+	sectionModel->aboutToMove = [this] {
+		commitCurrentSection();
+		beginUndoStep();
+	};
+	sectionModel->moved = [this](const SectionPath &landed) {
+		refreshSectionList(landed);
+		schedulePreviewRefresh();
+	};
+
+	/* A container is shown when anything in it is found, so a match is never left without its context. */
+	sectionFilter = new QSortFilterProxyModel(this);
+	sectionFilter->setSourceModel(sectionModel);
+	sectionFilter->setFilterRole(SectionTreeModel::SearchRole);
+	sectionFilter->setFilterCaseSensitivity(Qt::CaseInsensitive);
+	sectionFilter->setRecursiveFilteringEnabled(true);
+
+	sectionList = new SectionTreeView(listPane);
+	sectionList->setModel(sectionFilter);
 	auto *rowDelegate = new SectionRowDelegate(sectionList);
-	rowDelegate->onRename = [this](int row, const QString &name) {
-		/* Queued: the list is still closing its editor, and the rename rebuilds the list. */
-		QMetaObject::invokeMethod(this, [this, row, name] { renameRow(row, name); }, Qt::QueuedConnection);
+	rowDelegate->onRename = [this](const QModelIndex &row, const QString &name) {
+		/* Queued: the list is still closing its editor. */
+		QMetaObject::invokeMethod(
+			this, [this, path = pathFor(row), name] { renameSection(path, name); }, Qt::QueuedConnection);
 	};
 	sectionList->setItemDelegate(rowDelegate);
 	sectionList->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -1068,9 +1002,9 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	previewBodyLayout->addWidget(preview, 1);
 	/* A click on a section in the pane selects it in the list, so a long roll is edited from where it is seen. */
 	connect(preview, &PreviewWidget::sectionClicked, this, [this](int section) {
-		const int row = rowOf(SectionPath{{section}});
-		if (row >= 0)
-			sectionList->setCurrentRow(row);
+		const QModelIndex row = rowFor(SectionPath{{section}});
+		if (row.isValid())
+			sectionList->setCurrentIndex(row);
 	});
 
 	/*
@@ -1157,7 +1091,7 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	duplicateAction = makeAction("Designer.Duplicate", QKeySequence(Qt::CTRL | Qt::Key_D), this, Qt::WindowShortcut,
 				     &DesignerDialog::duplicateSection);
 	hideAction = makeAction("Designer.ToggleInRoll", QKeySequence(Qt::Key_H), sectionList,
-				Qt::WidgetWithChildrenShortcut, [this] { toggleRowVisibility(currentRow); });
+				Qt::WidgetWithChildrenShortcut, [this] { toggleSectionVisibility(currentPath); });
 	moveUpAction = makeAction("Designer.MoveUp", QKeySequence(Qt::ALT | Qt::Key_Up), sectionList,
 				  Qt::WidgetWithChildrenShortcut, [this] { moveSection(-1); });
 	moveDownAction = makeAction("Designer.MoveDown", QKeySequence(Qt::ALT | Qt::Key_Down), sectionList,
@@ -1206,8 +1140,12 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 		addShortcut(QKeySequence(Qt::Key_Space), scope, Qt::WidgetWithChildrenShortcut,
 			    [this] { setPlaying(!playing); });
 
-	connect(filterEdit, &QLineEdit::textChanged, this, &DesignerDialog::applyRowVisibility);
-	connect(sectionList, &SectionListWidget::visibilityToggled, this, &DesignerDialog::toggleRowVisibility);
+	connect(filterEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+		sectionFilter->setFilterFixedString(text.trimmed());
+		syncFolds();
+	});
+	connect(sectionList, &SectionTreeView::visibilityToggled, this,
+		[this](const QModelIndex &row) { toggleSectionVisibility(pathFor(row)); });
 	connect(zoomControl, &SegmentedControl::currentIndexChanged, this, [this](int index) {
 		preview->setZoom(index == 1 ? PreviewWidget::Zoom::Actual : PreviewWidget::Zoom::Fit);
 	});
@@ -1248,9 +1186,32 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	connect(previewCollapseButton, &QToolButton::clicked, this, [this] { setPreviewCollapsed(!previewCollapsed); });
 	connect(undoButton, &QToolButton::clicked, this, &DesignerDialog::undo);
 	connect(redoButton, &QToolButton::clicked, this, &DesignerDialog::redo);
-	connect(sectionList, &QListWidget::currentRowChanged, this, &DesignerDialog::onSelectionChanged);
-	connect(sectionList, &SectionListWidget::rowMoved, this, &DesignerDialog::moveSectionTo);
-	connect(sectionList, &SectionListWidget::blockFoldToggled, this, &DesignerDialog::toggleBlockFold);
+	connect(sectionList->selectionModel(), &QItemSelectionModel::currentChanged, this,
+		&DesignerDialog::onSelectionChanged);
+	/* After the tree's own connection, so the rows are there to be folded. */
+	connect(sectionFilter, &QAbstractItemModel::modelReset, this, &DesignerDialog::syncFolds);
+
+	/*
+	 * A fold is the tree's to show and the section's to keep (Section::childrenCollapsed), which
+	 * is what carries it through a move, a duplicate and an undo step. No undo step and no
+	 * re-render: it is what the list is showing, not what the roll says. A filter opens whatever
+	 * it finds, and nothing folded while one is up is remembered.
+	 */
+	const auto setFolded = [this](const QModelIndex &row, bool folded) {
+		const SectionPath path = pathFor(row);
+		Section *section = sectionAt(path);
+		if (section && filterEdit->text().trimmed().isEmpty())
+			section->childrenCollapsed = folded;
+
+		/* The editor must never be working on a row the list is not showing, so a selection folded away moves up to what folded it. */
+		if (folded && currentPath.depth() > path.depth() &&
+		    currentPath.steps.mid(0, path.steps.size()) == path.steps)
+			sectionList->setCurrentIndex(row);
+	};
+	connect(sectionList, &QTreeView::collapsed, this,
+		[setFolded](const QModelIndex &row) { setFolded(row, true); });
+	connect(sectionList, &QTreeView::expanded, this,
+		[setFolded](const QModelIndex &row) { setFolded(row, false); });
 	connect(editor, &SectionEditor::changed, this, &DesignerDialog::onSectionEdited);
 	connect(editor, &SectionEditor::presetSaveRequested, this, &DesignerDialog::savePreset);
 	connect(editor, &SectionEditor::presetDeleteRequested, this, &DesignerDialog::deletePreset);
@@ -1540,7 +1501,7 @@ void DesignerDialog::loadFromSource()
 
 	editor->setPresets(document.stylePresets);
 	editor->setBackgroundPresets(document.backgroundPresets);
-	refreshSectionList(0);
+	refreshSectionList(SectionPath{{0}});
 	markSaved();
 	refreshPreview();
 }
@@ -1770,73 +1731,26 @@ void DesignerDialog::stopPlayback()
 	stopButton->setEnabled(false);
 }
 
-Section *DesignerDialog::sectionAt(const SectionPath &path)
+QModelIndex DesignerDialog::rowFor(const SectionPath &path) const
 {
-	return const_cast<Section *>(std::as_const(*this).sectionAt(path));
+	return sectionFilter->mapFromSource(sectionModel->index(path));
 }
 
-const Section *DesignerDialog::sectionAt(const SectionPath &path) const
+SectionPath DesignerDialog::pathFor(const QModelIndex &row) const
 {
-	const Section *section = nullptr;
-	for (int index : path.steps) {
-		const qsizetype count = section ? static_cast<qsizetype>(section->children.size())
-						: document.sections.size();
-		if (index < 0 || index >= count)
-			return nullptr;
-		section = section ? &section->children[static_cast<size_t>(index)] : &document.sections.at(index);
-	}
-	return section;
+	return sectionModel->path(sectionFilter->mapToSource(row));
 }
 
-QVector<DesignerDialog::SectionPath> DesignerDialog::pathsInOrder() const
+void DesignerDialog::sectionChanged(const SectionPath &path)
 {
-	QVector<SectionPath> paths;
-	const std::function<void(const SectionPath &)> walk = [&](const SectionPath &path) {
-		paths.append(path);
-		const int count = static_cast<int>(sectionAt(path)->children.size());
-		for (int child = 0; child < count; ++child)
-			walk(path.child(child));
-	};
-	for (int index = 0; index < document.sections.size(); ++index)
-		walk(SectionPath{{index}});
-	return paths;
-}
-
-int DesignerDialog::rowOf(const SectionPath &path) const
-{
-	return rowPaths.indexOf(path);
-}
-
-DesignerDialog::SectionPath DesignerDialog::insertSection(const SectionPath &path, const Section &section)
-{
-	if (!path.isValid())
-		return path;
-
-	if (path.depth() == 0) {
-		const int at = std::clamp(path.index(), 0, static_cast<int>(document.sections.size()));
-		document.sections.insert(at, section);
-		return SectionPath{{at}};
-	}
-
-	/* Past the depth a roll is read back to, it lands after the container instead of inside it. */
-	Section *owner = sectionAt(path.owner());
-	if (!owner || path.depth() >= kMaxSectionDepth)
-		return insertSection(path.owner().sibling(path.owner().index() + 1), section);
-
-	const int at = std::clamp(path.index(), 0, static_cast<int>(owner->children.size()));
-	owner->children.insert(owner->children.begin() + at, section);
-	return path.sibling(at);
-}
-
-void DesignerDialog::removeSectionAt(const SectionPath &path)
-{
-	if (!sectionAt(path))
-		return;
-
-	if (Section *owner = sectionAt(path.owner()))
-		owner->children.erase(owner->children.begin() + path.index());
-	else
-		document.sections.removeAt(path.index());
+	/*
+	 * Said on the filter's behalf rather than the model's, so the row is drawn again without the
+	 * filter being asked again: a section being typed into does not leave the list for no longer
+	 * being what was searched for.
+	 */
+	const QModelIndex row = rowFor(path);
+	if (row.isValid())
+		emit sectionFilter->dataChanged(row, row);
 }
 
 void DesignerDialog::highlightCurrentSection()
@@ -1862,149 +1776,49 @@ int DesignerDialog::highlightFor(const SectionPath &path) const
 	return path.steps.value(0, -1);
 }
 
-void DesignerDialog::fillRowItem(QListWidgetItem *item, const SectionPath &path, const Section &section) const
+void DesignerDialog::refreshSectionList(SectionPath select)
 {
-	const bool block = sectionHoldsSections(section.type);
-	const int held = block ? static_cast<int>(section.children.size()) : 0;
-
-	item->setText(section.displayLabel());
-	item->setToolTip(QString::fromUtf8(sectionTypeName(section.type)));
-	item->setFlags(item->flags() | Qt::ItemIsEditable);
-	item->setData(kTypeRole, static_cast<int>(section.type));
-	item->setData(kVisibleRole, section.visible);
-	item->setData(kDepthRole, path.depth());
-	item->setData(kMarkerRole, section.type == SectionType::Spacer || section.type == SectionType::Action ||
-					   section.type == SectionType::PageBreak);
-	item->setData(kLabelRole, section.label);
-
-	/*
-	 * A block says how many sections it holds, which is the one thing about it a folded row cannot
-	 * show for itself, and carries the arrow that folds it. A block holding nothing has nothing to
-	 * fold.
-	 */
-	QString detail = describeSection(section);
-	/* An unnamed spacer already says its height in the name it gives itself. */
-	if (section.type == SectionType::Spacer && section.label.isEmpty())
-		detail.clear();
-	if (block)
-		detail = moduleText("Designer.Detail.Holding").arg(detail).arg(held);
-	item->setData(kDetailRole, detail);
-	item->setData(kBlockRowRole, block && held > 0);
-	item->setData(kFoldRole, block && held > 0 ? (section.childrenCollapsed ? 2 : 1) : 0);
-
-	if (const Section *owner = sectionAt(path.owner()))
-		item->setData(kLastChildRole, path.index() + 1 == static_cast<int>(owner->children.size()));
-}
-
-void DesignerDialog::toggleBlockFold(int row)
-{
-	if (row < 0 || row >= rowPaths.size())
-		return;
-
-	const SectionPath path = rowPaths.at(row);
-	Section *section = sectionAt(path);
-	if (!section || !sectionHoldsSections(section->type) || section->children.empty())
-		return;
-
-	/* Whatever is half-typed into the editor belongs to the document before the list is rebuilt. */
-	commitCurrentSection();
-
-	section->childrenCollapsed = !section->childrenCollapsed;
-
-	/*
-	 * No undo step and no re-render: this is what the list is showing, not what the roll says.
-	 * The selection follows a child that has just been folded away up to the block itself, which
-	 * refreshSectionList does for any hidden row it is handed.
-	 */
-	refreshSectionList(currentRow);
-}
-
-void DesignerDialog::refreshSectionList(int selectRow)
-{
-	const QSignalBlocker blocker(sectionList);
-
-	sectionList->clear();
-	rowPaths = pathsInOrder();
-
-	for (const SectionPath &path : rowPaths) {
-		const Section *section = sectionAt(path);
-		if (!section)
-			continue;
-
-		fillRowItem(new QListWidgetItem(sectionList), path, *section);
-	}
-
+	/* Cleared first so nothing on the way can write the editor back into a row that has moved. */
+	currentPath = SectionPath{};
+	sectionModel->reload();
 	sectionsLabel->setText(moduleText("Designer.Sections.Count").arg(document.sections.size()));
-	applyRowVisibility();
 
-	int row = std::clamp(selectRow, -1, static_cast<int>(rowPaths.size()) - 1);
+	/* Where that names nothing any more: what came before it, or failing that what held it. */
+	while (select.isValid() && !sectionAt(select))
+		select = select.index() > 0 ? select.sibling(select.index() - 1) : select.owner();
 
-	/*
-	 * Never a row nothing can see: a selection folded away leaves the editor working on a
-	 * section the list is not showing, so it moves up to the block that folded it.
-	 */
-	while (row >= 0 && row < sectionList->count() && sectionList->item(row)->isHidden() &&
-	       rowPaths.at(row).depth() > 0)
-		row = rowOf(rowPaths.at(row).owner());
-	sectionList->setCurrentRow(row);
-	currentRow = row;
-	currentPath = row >= 0 ? rowPaths.at(row) : SectionPath{};
-	/* Set here as well as on selection: this path moves the row with the list's signals blocked. */
-	highlightCurrentSection();
-
-	if (const Section *section = sectionAt(currentPath))
-		editor->setSection(*section);
-
-	editor->setEnabled(row >= 0);
+	/* Reading the document again left nothing selected, so selecting a row is a change and onSelectionChanged follows it. */
+	const QModelIndex row = rowFor(select);
+	sectionList->setCurrentIndex(row);
+	if (!row.isValid())
+		onSelectionChanged();
 }
 
-void DesignerDialog::applyRowVisibility()
+void DesignerDialog::syncFolds()
 {
-	const QString needle = filterEdit->text().trimmed();
-	const bool filtering = !needle.isEmpty();
+	const bool filtering = !filterEdit->text().trimmed().isEmpty();
 
-	const auto matches = [&needle](const QListWidgetItem *item) {
-		return item->text().contains(needle, Qt::CaseInsensitive) ||
-		       item->data(kDetailRole).toString().contains(needle, Qt::CaseInsensitive) ||
-		       item->toolTip().contains(needle, Qt::CaseInsensitive);
-	};
-
-	for (int row = 0; row < sectionList->count() && row < rowPaths.size(); ++row) {
-		QListWidgetItem *item = sectionList->item(row);
-		const SectionPath &path = rowPaths.at(row);
-
-		bool show = true;
-		if (filtering) {
-			/* A block is shown when anything in it matches, so a match is never left without its context. */
-			show = matches(item);
-			for (int child = row + 1;
-			     !show && child < rowPaths.size() && rowPaths.at(child).depth() > path.depth(); ++child)
-				show = matches(sectionList->item(child));
-		} else {
-			/* A folded container's rows stay in the list, and out of sight; see toggleBlockFold. */
-			for (SectionPath owner = path.owner(); show && owner.isValid(); owner = owner.owner())
-				show = !sectionAt(owner)->childrenCollapsed;
-		}
-
-		item->setHidden(!show);
-	}
-
-	/* A drop is placed by the row it follows, which a filtered list cannot be trusted to show. */
+	/* A drop is placed by the rows either side of it, which a filtered list cannot be trusted to show. */
 	sectionList->setDragEnabled(!filtering);
+
+	/* Blocked, so that putting the folds back is not taken for the user making them. */
+	const QSignalBlocker blocker(sectionList);
+	sectionList->expandAll();
+	if (filtering)
+		return;
+
+	const QModelIndexList folded = sectionFilter->match(sectionFilter->index(0, 0), SectionTreeModel::FoldedRole,
+							    true, -1, Qt::MatchExactly | Qt::MatchRecursive);
+	for (const QModelIndex &row : folded)
+		sectionList->collapse(row);
 }
 
 DesignerDialog::DocumentSnapshot DesignerDialog::snapshot() const
 {
-	return DocumentSnapshot{document.sections,
-				document.stylePresets,
-				document.backgroundPresets,
-				document.bundleFonts,
-				document.bundledFonts,
-				document.fontSubstitutions,
-				document.markup,
-				document.variables,
-				document.endingActions,
-				currentRow};
+	return DocumentSnapshot{document.sections,    document.stylePresets, document.backgroundPresets,
+				document.bundleFonts, document.bundledFonts, document.fontSubstitutions,
+				document.markup,      document.variables,    document.endingActions,
+				currentPath};
 }
 
 void DesignerDialog::beginUndoStep()
@@ -2051,13 +1865,9 @@ void DesignerDialog::restore(const DocumentSnapshot &state)
 	document.variables = state.variables;
 	document.endingActions = state.endingActions;
 
-	/* Cleared first so refreshSectionList cannot write the editor back into a stale row. */
-	currentPath = SectionPath{};
-	currentRow = -1;
 	editor->setPresets(document.stylePresets);
 	editor->setBackgroundPresets(document.backgroundPresets);
-	refreshSectionList(-1);
-	refreshSectionList(std::min(state.currentIndex, static_cast<int>(rowPaths.size()) - 1));
+	refreshSectionList(state.current);
 	refreshPreview();
 }
 
@@ -2173,10 +1983,8 @@ void DesignerDialog::onSelectionChanged()
 	editBurstOpen = false;
 	editBurstTimer->stop();
 
-	const int row = sectionList->currentRow();
-	currentRow = row;
-	currentPath = row >= 0 && row < rowPaths.size() ? rowPaths.at(row) : SectionPath{};
-	editor->setEnabled(row >= 0);
+	currentPath = pathFor(sectionList->currentIndex());
+	editor->setEnabled(currentPath.isValid());
 	highlightCurrentSection();
 
 	if (const Section *section = sectionAt(currentPath))
@@ -2193,11 +2001,13 @@ void DesignerDialog::commitCurrentSection()
 	 * The editor knows nothing about children -- a sticky block's contents are edited as their
 	 * own rows -- so what it hands back carries none, and the block's own are put back over the
 	 * top of it. Writing the editor's copy through unchanged would empty the block on the first
-	 * keystroke made anywhere on its form.
+	 * keystroke made anywhere on its form. Its fold is the list's in the same way.
 	 */
 	std::vector<Section> children = std::move(section->children);
+	const bool folded = section->childrenCollapsed;
 	*section = editor->section();
 	section->children = std::move(children);
+	section->childrenCollapsed = folded;
 }
 
 void DesignerDialog::onSectionEdited()
@@ -2205,12 +2015,7 @@ void DesignerDialog::onSectionEdited()
 	beginEditUndoStep();
 	commitCurrentSection();
 
-	const Section *section = sectionAt(currentPath);
-	if (section && currentRow >= 0 && currentRow < sectionList->count()) {
-		const QSignalBlocker blocker(sectionList);
-		fillRowItem(sectionList->item(currentRow), currentPath, *section);
-	}
-
+	sectionChanged(currentPath);
 	schedulePreviewRefresh();
 }
 
@@ -2231,9 +2036,9 @@ void DesignerDialog::duplicateSection()
 	 * starts from it; Enter keeps it.
 	 */
 	copy.label = moduleText("Designer.NameSection.CopySuffix").arg(section->displayLabel());
-	const SectionPath added = insertSection(currentPath.sibling(currentPath.index() + 1), copy);
-	refreshSectionList(-1);
-	refreshSectionList(rowOf(added));
+	const SectionPath added = currentPath.sibling(currentPath.index() + 1);
+	insertSection(document, added, copy);
+	refreshSectionList(added);
 	schedulePreviewRefresh();
 	renameSelected();
 }
@@ -2249,15 +2054,10 @@ void DesignerDialog::removeSection()
 	const QString name = section->displayLabel();
 	beginUndoStep();
 
-	const int removedRow = currentRow;
-	/* Drop the stale selection first so the editor cannot write back into the gap. */
+	/* Whatever takes its place is selected next. */
 	const SectionPath removed = currentPath;
-	currentPath = SectionPath{};
-	currentRow = -1;
-	removeSectionAt(removed);
-
-	refreshSectionList(-1);
-	refreshSectionList(std::min(removedRow, static_cast<int>(rowPaths.size()) - 1));
+	takeSection(document, removed);
+	refreshSectionList(removed);
 	schedulePreviewRefresh();
 
 	/*
@@ -2279,10 +2079,8 @@ void DesignerDialog::addSectionOfType(SectionType type)
 	 */
 	const SectionPath at = currentPath.isValid() ? currentPath.sibling(currentPath.index() + 1)
 						     : SectionPath{{static_cast<int>(document.sections.size())}};
-
-	const SectionPath added = insertSection(at, Section::makeDefault(type));
-	refreshSectionList(-1);
-	refreshSectionList(rowOf(added));
+	insertSection(document, at, Section::makeDefault(type));
+	refreshSectionList(at);
 	schedulePreviewRefresh();
 
 	/*
@@ -2304,34 +2102,29 @@ void DesignerDialog::openAddGallery()
 
 void DesignerDialog::renameSelected()
 {
-	if (currentRow < 0 || currentRow >= sectionList->count())
+	if (!currentPath.isValid())
 		return;
 
 	setSectionsCollapsed(false);
 
 	/* Deferred so a menu or popup that started this has gone, and the list can take the focus. */
 	QTimer::singleShot(0, this, [this] {
-		if (currentRow < 0 || currentRow >= sectionList->count())
+		const QModelIndex row = sectionList->currentIndex();
+		if (!row.isValid())
 			return;
-		QListWidgetItem *item = sectionList->item(currentRow);
 		sectionList->setFocus();
-		sectionList->scrollToItem(item);
-		sectionList->editItem(item);
+		sectionList->scrollTo(row);
+		sectionList->edit(row);
 	});
 }
 
-void DesignerDialog::renameRow(int row, const QString &typed)
+void DesignerDialog::renameSection(const SectionPath &path, const QString &typed)
 {
-	if (row < 0 || row >= rowPaths.size())
-		return;
+	commitCurrentSection();
 
-	const SectionPath path = rowPaths.at(row);
-	Section *section = sectionAt(path);
+	const Section *section = std::as_const(*this).sectionAt(path);
 	if (!section)
 		return;
-
-	commitCurrentSection();
-	section = sectionAt(path);
 
 	QString name = typed.trimmed();
 
@@ -2347,47 +2140,40 @@ void DesignerDialog::renameRow(int row, const QString &typed)
 	if (name == section->label)
 		return;
 
+	/* Written through a pointer taken after the step, which is what parts the roll from the step's copy of it. */
 	beginUndoStep();
-	section->label = name;
+	Section *renamed = sectionAt(path);
+	renamed->label = name;
 
-	const QSignalBlocker blocker(sectionList);
-	fillRowItem(sectionList->item(row), path, *section);
-	if (row == currentRow)
-		editor->setSection(*section);
+	sectionChanged(path);
+	if (path == currentPath)
+		editor->setSection(*renamed);
 	schedulePreviewRefresh();
 }
 
-void DesignerDialog::toggleRowVisibility(int row)
+void DesignerDialog::toggleSectionVisibility(const SectionPath &path)
 {
-	if (row < 0 || row >= rowPaths.size())
-		return;
-
 	commitCurrentSection();
 
-	const SectionPath path = rowPaths.at(row);
-	Section *section = sectionAt(path);
-	if (!section)
+	if (!sectionAt(path))
 		return;
 
 	beginUndoStep();
+	Section *section = sectionAt(path);
 	section->visible = !section->visible;
 
-	{
-		const QSignalBlocker blocker(sectionList);
-		fillRowItem(sectionList->item(row), path, *section);
-	}
-	if (row == currentRow)
+	sectionChanged(path);
+	if (path == currentPath)
 		editor->setSection(*section);
 	schedulePreviewRefresh();
 }
 
 void DesignerDialog::showSectionMenu(const QPoint &position)
 {
-	const int row = sectionList->indexAt(position).row();
-	if (row >= 0 && row != currentRow)
-		sectionList->setCurrentRow(row);
+	const bool onRow = sectionList->indexAt(position).isValid();
+	if (onRow)
+		sectionList->setCurrentIndex(sectionList->indexAt(position));
 
-	const bool onRow = row >= 0;
 	for (QAction *action : {renameAction, duplicateAction, hideAction, moveUpAction, moveDownAction, removeAction})
 		action->setEnabled(onRow);
 
@@ -2422,10 +2208,7 @@ void DesignerDialog::startFromTemplate(int index)
 
 	const RollTemplate &chosen = rollTemplates().at(index);
 	document.sections = chosen.build();
-	currentPath = SectionPath{};
-	currentRow = -1;
-	refreshSectionList(-1);
-	refreshSectionList(0);
+	refreshSectionList(SectionPath{{0}});
 	schedulePreviewRefresh();
 
 	toast->showMessage(moduleText("Designer.Template.Started").arg(moduleText(chosen.nameKey)), [this] { undo(); });
@@ -2433,87 +2216,16 @@ void DesignerDialog::startFromTemplate(int index)
 
 void DesignerDialog::moveSection(int delta)
 {
-	commitCurrentSection();
-
 	/*
 	 * Within the section's own container. The buttons are for ordering a run, and a section that
 	 * hopped into or out of a sticky block on its way up the list would be doing something the
 	 * arrow it was clicked on never said it would; dragging is what moves a section between
 	 * containers, where the drop says plainly where it landed.
+	 *
+	 * The model counts a destination before the row is lifted out, so one place down is two rows on.
 	 */
-	const SectionPath target = currentPath.sibling(currentPath.index() + delta);
-	if (!sectionAt(currentPath) || !sectionAt(target))
-		return;
-
-	beginUndoStep();
-	std::swap(*sectionAt(currentPath), *sectionAt(target));
-
-	refreshSectionList(-1);
-	refreshSectionList(rowOf(target));
-	schedulePreviewRefresh();
-}
-
-void DesignerDialog::moveSectionTo(int from, int to)
-{
-	commitCurrentSection();
-
-	const int count = rowPaths.size();
-	if (from < 0 || from >= count || to < 0 || to >= count || from == to)
-		return;
-
-	const SectionPath fromPath = rowPaths.at(from);
-	const Section *moved = sectionAt(fromPath);
-	if (!moved)
-		return;
-
-	/*
-	 * A container moves with everything in it, which is as many rows as it holds; `to` is counted as
-	 * if only its own row had gone. Dropped among its own rows, it stays where it is.
-	 */
-	int span = 1;
-	while (from + span < count && rowPaths.at(from + span).depth() > fromPath.depth())
-		++span;
-	const int dropped = to > from ? to + 1 : to;
-	if (dropped > from && dropped <= from + span)
-		return;
-
-	const Section section = *moved;
-
-	beginUndoStep();
-	removeSectionAt(fromPath);
-
-	/*
-	 * Where it lands is decided by the row it now follows, which is the rule the list is already
-	 * showing: drop something under an open container and it becomes the first thing in it; drop it
-	 * under anything else and it follows that, in whatever holds that. Reading the drop off what
-	 * precedes it is what lets one drag both put a section into a container and take it back out,
-	 * without a second gesture to learn.
-	 */
-	const QVector<SectionPath> after = pathsInOrder();
-	const int predecessorRow = (dropped > from ? dropped - span : dropped) - 1;
-
-	SectionPath at{{0}};
-	if (predecessorRow >= 0 && predecessorRow < after.size()) {
-		/*
-		 * Folded, a container is one row that stands for all of it, so the gap under that row is the
-		 * gap under the container -- not the way into a fold the user has just put away.
-		 */
-		SectionPath before = after.at(predecessorRow);
-		for (SectionPath owner = before.owner(); owner.isValid(); owner = owner.owner()) {
-			if (sectionAt(owner)->childrenCollapsed)
-				before = owner;
-		}
-
-		const Section *precedes = sectionAt(before);
-		at = sectionHoldsSections(precedes->type) && !precedes->childrenCollapsed
-			     ? before.child(0)
-			     : before.sibling(before.index() + 1);
-	}
-
-	const SectionPath landed = insertSection(at, section);
-	refreshSectionList(-1);
-	refreshSectionList(rowOf(landed));
-	schedulePreviewRefresh();
+	const QModelIndex row = sectionModel->index(currentPath);
+	sectionModel->moveRow(row.parent(), row.row(), row.parent(), row.row() + (delta > 0 ? 2 : -1));
 }
 
 bool DesignerDialog::shouldEditLinkedPreset(const QString &name, QHash<QString, bool> *choices)
@@ -2671,11 +2383,9 @@ void DesignerDialog::importJson()
 	document.sections = loaded.sections;
 	document.stylePresets = loaded.stylePresets;
 	document.backgroundPresets = loaded.backgroundPresets;
-	currentPath = SectionPath{};
-	currentRow = -1;
 	editor->setPresets(document.stylePresets);
 	editor->setBackgroundPresets(document.backgroundPresets);
-	refreshSectionList(document.sections.isEmpty() ? -1 : 0);
+	refreshSectionList(SectionPath{{0}});
 	refreshPreview();
 }
 

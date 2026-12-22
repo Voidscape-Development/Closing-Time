@@ -86,6 +86,7 @@ src/
     DesignerWidgets.{hpp,cpp} the designer's small parts: type badges, switch, chips, segmented control,
                              undo toast, spacing diagram, timeline scrubber, remembered fold state
     AddSectionGallery.{hpp,cpp} the add-section picker: every type as a sketch of itself
+    SectionTreeModel.{hpp,cpp} the document's sections as a tree model: paths, moves and drops
     SectionEditor.{hpp,cpp}  per-section editor + StyleEditor
     BackgroundControls.{hpp,cpp} BackgroundEditor: one panel's fill, shape, edge and preset
     StyleControls.{hpp,cpp}  color button, gradient stop editor and its swatch
@@ -1516,22 +1517,31 @@ table the *Content* page is showing is the one thing on it worth growing, so it 
 slack instead whenever the selected type has one, and asks for enough height to read a run of
 entries at a glance.
 
-**A sticky block's children are branches off it, and fold away.** The list stays a `QListWidget`:
-a roll is a run of sections with one shallow exception in it, and a tree would trade the
-drag-and-drop reordering that already works for one that has to be taught which drops mean what.
-So a child row is drawn with a `├─`/`└─` branch, a block's own row carries a `▾`/`▸` and a count of
-what it holds, and every other top-level row takes a blank of the same width so the names line up.
-Folding hides the child rows rather than removing them, so every row index still means the path it
-always did. The fold lives on the section (`Section::childrenCollapsed`) and is deliberately
-neither saved nor loaded: it is view state like a settings group's fold, but keeping it on the
-section is what carries it through a move, a duplicate and an undo step without a table of row
-numbers to remap at each of them. Two consequences are handled where they arise: a selection folded
-away moves up to the block that folded it, since the editor must never be working on a row the list
-is not showing; and a drop just under a *folded* block lands after the block rather than inside it,
-because one row standing for the whole block is not an invitation into a fold the user has just put
-away. The click is caught in `SectionListWidget::mousePressEvent` — a press is where a drag starts,
-so there is nothing later to ask — and which rows carry an arrow is marked on the item, leaving the
-list knowing nothing about what a section is.
+**The section list is a tree over the document.** `SectionTreeModel` is a `QAbstractItemModel`
+whose rows are the document's sections and whose children are `Section::children`, shown in a
+`QTreeView` through a `QSortFilterProxyModel` that is the filter box. It holds no sections of its
+own, so there is still one order and it is the document's; what the tree brings is the indentation,
+the fold arrows and the drop positions that were once drawn and worked out by hand. An index
+carries the *path* of what holds its row, never a pointer to it: the sections are implicitly shared
+with every undo step, and the first edit after a snapshot moves them all.
+
+Every change of shape is a model reset, a move included. A path is a section's place rather than
+its identity, so there is nothing to tell a view which of its rows a moved container's children
+became, and the designer has to be able to put the selection and the folds back from the document
+for an undo step anyway — so that is what it does after each one (`refreshSectionList`,
+`syncFolds`). The fold therefore still lives on the section (`Section::childrenCollapsed`),
+deliberately neither saved nor loaded: it is view state like a settings group's fold, but keeping it
+on the section is what carries it through a move, a duplicate and an undo step. The tree reports a
+fold and the dialog writes it down; a filter opens whatever it finds, and nothing folded while one
+is up is remembered. A selection folded away moves up to the container that folded it, since the
+editor must never be working on a row the list is not showing.
+
+The model is under `ui/` but includes none of it, and carries no `Q_OBJECT`, so the offscreen
+harness compiles it directly and runs Qt's model tester over it. The two things it would have
+signalled are plain callbacks instead: `aboutToMove`, where the dialog takes the undo step for a
+move whoever started it, and `moved`. The one click the tree knows nothing about, the eye, is caught
+in `SectionTreeView::mousePressEvent` — a press is where a drag starts, so there is nothing later
+to ask.
 
 **A table can be taken out into a window of its own.** The editor pane is a third of a designer
 wide and a cast list is two hundred rows long, so the entry table carries a *Bigger...* button that opens the table itself — reparented into a modal
@@ -1560,9 +1570,11 @@ Preview re-renders are debounced by
 250 ms so typing does not re-rasterize the strip on every keystroke, and the render itself
 happens off-thread, so even a roll that takes seconds to rasterize leaves the window usable.
 
-Sections reorder by drag-and-drop as well as by the move buttons. The list widget reports
-the drop rather than performing it — the document owns the order, and letting the view
-rearrange its own items too would leave two orders to reconcile.
+Sections reorder by drag-and-drop as well as by the move buttons, and both are the model's
+`moveRows`. A drop between two rows lands there, in whatever holds them; a drop on a container goes
+to the end of what it holds. `canMove` is the one place that says no: only a container holds
+sections, nothing goes inside itself, and nothing goes deeper than `kMaxSectionDepth`. The drop is
+never reported to the view as done, because a view told a move succeeded removes the row it dragged.
 
 **Undo** is a stack of whole-document snapshots covering exactly what the designer owns:
 sections and style presets. Snapshots rather than command objects because a document is a
