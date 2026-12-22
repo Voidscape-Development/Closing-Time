@@ -856,10 +856,10 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	sectionModel->describe = [](const Section &section) {
 		QString detail = describeSection(section);
 		/* An unnamed spacer already says its height in the name it gives itself. */
-		if (section.type == SectionType::Spacer && section.label.isEmpty())
+		if (section.type() == SectionType::Spacer && section.label.isEmpty())
 			detail.clear();
 		/* A container says how many sections it holds, which a folded row cannot show for itself. */
-		if (sectionHoldsSections(section.type))
+		if (section.shape.holdsSections())
 			detail = moduleText("Designer.Detail.Holding").arg(detail).arg(section.children.size());
 		return detail;
 	};

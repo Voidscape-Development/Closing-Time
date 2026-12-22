@@ -2003,8 +2003,8 @@ double sectionBleed(const Document &document, const Section &section)
 	 * too -- and a divider counts whatever its center holds, since its rule is inked by
 	 * the same style and can carry the same shadow with nothing but artwork in it.
 	 */
-	if (!(sectionUsesText(section.type) || sectionUsesLogos(section.type) ||
-	      section.type == SectionType::SectionDivider))
+	if (!(section.shape.usesText() || section.shape.usesLogos() ||
+	      section.type() == SectionType::SectionDivider))
 		return bleed;
 
 	bleed = std::max({bleed, document.effectiveStyle(section).effectBleed(),
@@ -2092,7 +2092,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 	 * Left before anything below can measure it, so that it cannot take up room by accident. A page
 	 * break is a marker too: drawn by the overlay as a line, and read by the pages timeline.
 	 */
-	if (section.type == SectionType::Action || section.type == SectionType::PageBreak) {
+	if (section.type() == SectionType::Action || section.type() == SectionType::PageBreak) {
 		if (self) {
 			node.rect = QRectF(frameX, top, frameWidth, 0);
 			node.box = static_cast<int>(LayoutBox::Kind::Action);
@@ -2139,7 +2139,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 	 * A sticky block is the exception: it spans its frame whatever these say, because what it
 	 * holds is whole sections and each of them carries a box of its own.
 	 */
-	const bool spansCanvas = section.type == SectionType::StickyBlock;
+	const bool spansCanvas = section.type() == SectionType::StickyBlock;
 
 	const qreal boxWidth = spansCanvas || frame.fill ? frameWidth
 							 : std::clamp(section.sectionWidth, 0.0, 1.0) * frameWidth;
@@ -2163,7 +2163,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 	int y = top + section.paddingTop;
 	const int contentTop = y;
 
-	switch (section.type) {
+	switch (section.type()) {
 	case SectionType::Spacer:
 		y += section.spacerHeight;
 		break;
@@ -2215,7 +2215,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		for (const Section &child : section.children) {
 			if (!child.visible)
 				continue;
-			if (child.type == SectionType::Action || child.type == SectionType::PageBreak) {
+			if (child.type() == SectionType::Action || child.type() == SectionType::PageBreak) {
 				layoutSection(self, child, document, tools, y, Frame{contentX, contentWidth});
 				continue;
 			}
@@ -2426,7 +2426,7 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		 * the same call and come out where they always did.
 		 */
 		const TextStyle &subtitleStyle = document.effectiveSecondaryStyle(section);
-		const QString subtitle = sectionUsesSubtitles(section.type) ? section.secondaryText : QString();
+		const QString subtitle = section.shape.usesSubtitles() ? section.secondaryText : QString();
 		const bool hasText = !section.text.isEmpty() || !subtitle.isEmpty();
 
 		const LogoArt art = logos.resolve(section.logo);
@@ -2873,9 +2873,9 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 		if (count == 0)
 			break;
 
-		const bool stacks = sectionStacksLines(section.type);
-		const bool cards = sectionUsesCards(section.type);
-		const int columns = sectionUsesColumns(section.type) ? std::max(1, section.columns) : 1;
+		const bool stacks = section.shape.stacksLines();
+		const bool cards = section.shape.usesCards();
+		const int columns = section.shape.usesColumns() ? std::max(1, section.columns) : 1;
 		const int gap = columns > 1 ? section.columnGap : 0;
 		const int columnWidth = std::max(1, (contentWidth - (columns - 1) * gap) / columns);
 		const int rows = (count + columns - 1) / columns;
@@ -3111,8 +3111,8 @@ int layoutSection(LayoutNode *out, const Section &section, const Document &docum
 
 		const int columnWidth = std::max(1, (contentWidth - (columns - 1) * section.columnGap) / columns);
 		const int rows = (count + columns - 1) / columns;
-		const bool logoMode = section.type == SectionType::MultiLogoList;
-		const bool subtitleMode = sectionUsesSubtitles(section.type);
+		const bool logoMode = section.type() == SectionType::MultiLogoList;
+		const bool subtitleMode = section.shape.usesSubtitles();
 		const TextStyle &subtitleStyle = document.effectiveSecondaryStyle(section);
 
 		/*
@@ -3389,7 +3389,7 @@ void flatten(const LayoutNode &node, RollLayout *layout, bool boxes, QPointF off
 		layout->animatedLogos.append(placement);
 	}
 
-	if (node.section && !node.block && node.section->type == SectionType::Action) {
+	if (node.section && !node.block && node.section->type() == SectionType::Action) {
 		ActionCuePlacement cue;
 		cue.top = qRound(rect.top() - origin);
 		cue.block = block;
@@ -3888,7 +3888,7 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 
 	/* What a roll played as pages is cut from: every section's extent, and where the breaks are. */
 	for (const PlacedSection &entry : placed) {
-		if (entry.section->type == SectionType::PageBreak)
+		if (entry.section->type() == SectionType::PageBreak)
 			layout->spans.append(RollSpan{entry.top, 0, true});
 		else if (entry.height > 0)
 			layout->spans.append(RollSpan{entry.top, entry.height, false});
@@ -3963,8 +3963,8 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		 * Action section draws nothing anywhere, and a picture of nothing is still a picture to
 		 * rasterize, cache and upload.
 		 */
-		if (entry.section->type == SectionType::StickyBlock || entry.section->type == SectionType::Action ||
-		    entry.section->type == SectionType::PageBreak)
+		if (entry.section->type() == SectionType::StickyBlock || entry.section->type() == SectionType::Action ||
+		    entry.section->type() == SectionType::PageBreak)
 			continue;
 
 		const int margin = pictureMargin(document, *entry.section);
@@ -3991,7 +3991,7 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		 * block is part of the block's picture and arrives with the block.
 		 */
 		const Divider &figure = entry.section->divider;
-		if (entry.section->type == SectionType::SectionDivider && figure.reveal != DividerReveal::None) {
+		if (entry.section->type() == SectionType::SectionDivider && figure.reveal != DividerReveal::None) {
 			for (const LayoutNode &box : layer.node->children) {
 				if (box.box != static_cast<int>(LayoutBox::Kind::Divider))
 					continue;

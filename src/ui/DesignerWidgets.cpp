@@ -635,12 +635,12 @@ QString describeSection(const Section &section)
 
 	const int entries = static_cast<int>(section.entries.size());
 
-	switch (sectionFamily(section.type)) {
+	switch (sectionFamily(section.type())) {
 	case SectionFamily::Bridged:
 		return moduleText("Designer.Detail.Bridged")
 			.arg(count(entries, "Designer.Detail.Row", "Designer.Detail.Rows"));
 	case SectionFamily::List:
-		return QStringLiteral("%1 · %2").arg(QString::fromUtf8(sectionTypeName(section.type)),
+		return QStringLiteral("%1 · %2").arg(QString::fromUtf8(sectionTypeName(section.type())),
 						     count(entries, "Designer.Detail.Entry",
 							   "Designer.Detail.Entries"));
 	case SectionFamily::Columns:
@@ -656,7 +656,7 @@ QString describeSection(const Section &section)
 	case SectionFamily::Action:
 		return moduleText("Designer.Detail.Action").arg(qRound(section.actionLine * 100.0));
 	default:
-		return QString::fromUtf8(sectionTypeName(section.type));
+		return QString::fromUtf8(sectionTypeName(section.type()));
 	}
 }
 

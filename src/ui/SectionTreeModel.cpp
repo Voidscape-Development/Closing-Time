@@ -169,7 +169,7 @@ QVariant SectionTreeModel::data(const QModelIndex &index, int role) const
 		return describe ? describe(*section) : QString();
 	};
 	const auto typeName = [&] {
-		return QString::fromUtf8(sectionTypeName(section->type));
+		return QString::fromUtf8(sectionTypeName(section->type()));
 	};
 
 	switch (role) {
@@ -181,14 +181,14 @@ QVariant SectionTreeModel::data(const QModelIndex &index, int role) const
 	case Qt::ToolTipRole:
 		return typeName();
 	case TypeRole:
-		return static_cast<int>(section->type);
+		return static_cast<int>(section->type());
 	case DetailRole:
 		return detail();
 	case VisibleRole:
 		return section->visible;
 	case MarkerRole:
-		return section->type == SectionType::Spacer || section->type == SectionType::Action ||
-		       section->type == SectionType::PageBreak;
+		return section->type() == SectionType::Spacer || section->type() == SectionType::Action ||
+		       section->type() == SectionType::PageBreak;
 	case FoldedRole:
 		return section->childrenCollapsed;
 	case SearchRole:
@@ -206,7 +206,7 @@ Qt::ItemFlags SectionTreeModel::flags(const QModelIndex &index) const
 
 	const Qt::ItemFlags flags = Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable |
 				    Qt::ItemIsDragEnabled;
-	return sectionHoldsSections(section->type) ? flags | Qt::ItemIsDropEnabled : flags;
+	return section->shape.holdsSections() ? flags | Qt::ItemIsDropEnabled : flags;
 }
 
 void SectionTreeModel::reload()
@@ -219,7 +219,7 @@ bool SectionTreeModel::canMove(const SectionPath &from, const SectionPath &owner
 {
 	const Section *moved = sectionAt(std::as_const(*document), from);
 	const Section *holder = sectionAt(std::as_const(*document), owner);
-	if (!moved || (owner.isValid() && !(holder && sectionHoldsSections(holder->type))))
+	if (!moved || (owner.isValid() && !(holder && holder->shape.holdsSections())))
 		return false;
 
 	if (at < 0 || at > rowCount(index(owner)))

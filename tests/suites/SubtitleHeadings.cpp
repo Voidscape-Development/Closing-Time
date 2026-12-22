@@ -56,7 +56,7 @@ CT_SUITE(stack_geometry, "Two lines stacked: the gap inside a pair, and the empt
 	titleOnly.secondaryText.clear();
 
 	Section plain = titleOnly;
-	plain.type = SectionType::Title;
+	plain.setType(SectionType::Title);
 
 	checkEq(measure(documentWith(titleOnly)), measure(documentWith(plain)),
 		"a heading with its subtitle blank is exactly as tall as a plain Title");

@@ -1906,7 +1906,7 @@ void SectionEditor::setSection(const Section &source)
 	loading = true;
 	current = source;
 
-	showTypeAsSwitches(source.type);
+	showTypeAsSwitches(source.type());
 	labelEdit->setText(source.label);
 	{
 		/* The name the section gives itself, shown for as long as it has not been given one. */
@@ -1925,8 +1925,8 @@ void SectionEditor::setSection(const Section &source)
 	 * somewhere else.
 	 */
 	{
-		const LogoPlayback &playback = !source.entries.isEmpty() && sectionUsesLogos(source.type) &&
-							       sectionUsesEntries(source.type)
+		const LogoPlayback &playback = !source.entries.isEmpty() && source.shape.usesLogos() &&
+							       source.shape.usesEntries()
 						       ? source.entries.first().logo.playback
 						       : source.logo.playback;
 		logoLoop->setChecked(playback.loop);
@@ -1959,7 +1959,7 @@ void SectionEditor::setSection(const Section &source)
 	 * box shows what the *type* says rather than what the field happens to carry: a list that was
 	 * once three columns wide and is now a plain one reads as one column, not as three.
 	 */
-	columns->setValue(sectionUsesColumns(source.type) ? source.columns : 1);
+	columns->setValue(source.shape.usesColumns() ? source.columns : 1);
 	columnGap->setValue(source.columnGap);
 	selectByData(fillOrder, source.fillAcross ? 1 : 0);
 	entryGap->setValue(source.entryGap);
@@ -2051,8 +2051,8 @@ void SectionEditor::setSection(const Section &source)
 		backgroundGroups.value(slot)->setChecked(source.hasBackground(slot));
 	}
 
-	applyTypeVisibility(source.type);
-	rebuildEntryTable(source.type, source.rowSubtitles);
+	applyTypeVisibility(source.type());
+	rebuildEntryTable(source.type(), source.rowSubtitles);
 	writeEntriesToTable(source);
 	/* After the tables, since what it asks about includes the artwork they hold. */
 	refreshLogoPlayback();
@@ -2069,7 +2069,7 @@ Section SectionEditor::section() const
 {
 	Section result = current;
 
-	result.type = composedType();
+	result.setType(composedType());
 	result.label = labelEdit->text();
 	result.visible = visibleBox->isChecked();
 	result.text = textEdit->toPlainText();
@@ -2110,7 +2110,7 @@ Section SectionEditor::section() const
 	result.entryGap = entryGap->value();
 	result.cellAlign = static_cast<StickyAnchor>(cellAlign->currentData().toInt());
 	/* Kept as they were while the type is something else, like every other field a type does not show. */
-	if (result.type == SectionType::Table)
+	if (result.type() == SectionType::Table)
 		result.tableColumns = typedTableColumns();
 	result.tableHeader = tableHeader->isChecked();
 	result.entrySort = static_cast<EntrySort>(entrySort->currentData().toInt());
@@ -2384,26 +2384,26 @@ void SectionEditor::refreshTabVisibility()
 
 SectionType SectionEditor::composedType() const
 {
-	SectionTypeSwitches switches;
-	switches.base = static_cast<SectionType>(typeBox->currentData().toInt());
-	switches.subtitle = typeSubtitle->isChecked();
-	switches.logo = typeLogo->isChecked();
-	switches.logoOnly = typeLogoOnly->isChecked();
-	switches.content = static_cast<SectionListContent>(typeListContent->currentData().toInt());
-	switches.multiColumn = columns->value() > 1;
-
-	return composeSectionType(switches);
+	/* The picker's base is a shape with nothing switched on; the switches are the rest of the shape. */
+	SectionShape shape = shapeOf(static_cast<SectionType>(typeBox->currentData().toInt()));
+	shape.subtitle = typeSubtitle->isChecked();
+	shape.logo = typeLogoOnly->isChecked() ? SectionLogo::Only
+		     : typeLogo->isChecked()   ? SectionLogo::Beside
+					       : SectionLogo::None;
+	shape.content = static_cast<SectionListContent>(typeListContent->currentData().toInt());
+	shape.multiColumn = columns->value() > 1;
+	return typeOf(shape);
 }
 
 void SectionEditor::showTypeAsSwitches(SectionType type)
 {
-	const SectionTypeSwitches switches = decomposeSectionType(type);
+	const SectionShape shape = shapeOf(type);
 
-	selectByData(typeBox, static_cast<int>(switches.base));
-	typeSubtitle->setChecked(switches.subtitle);
-	typeLogo->setChecked(switches.logo);
-	typeLogoOnly->setChecked(switches.logoOnly);
-	selectByData(typeListContent, static_cast<int>(switches.content));
+	selectByData(typeBox, static_cast<int>(baseTypeOf(shape)));
+	typeSubtitle->setChecked(shape.isHeading() && shape.usesSubtitles());
+	typeLogo->setChecked(shape.logo == SectionLogo::Beside);
+	typeLogoOnly->setChecked(shape.logo == SectionLogo::Only);
+	selectByData(typeListContent, static_cast<int>(shape.content));
 }
 
 void SectionEditor::onTypeSwitchChanged()
@@ -2444,12 +2444,12 @@ void SectionEditor::relayoutEntryTable(SectionType type)
 	 * row's right-hand name into the left-hand subtitle the moment subtitles were switched on.
 	 */
 	Section held;
-	held.type = tableType;
+	held.setType(tableType);
 	held.rowSubtitles = tableRowSubtitles;
 	readEntriesFromTable(&held);
 
 	const bool subtitles = rowSubtitles->isChecked();
-	held.type = type;
+	held.setType(type);
 	held.rowSubtitles = subtitles;
 	rebuildEntryTable(type, subtitles);
 	writeEntriesToTable(held);
@@ -2461,7 +2461,7 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 * The picker's own switches first: which of them apply is a property of the base type, and
 	 * the rest of this pass reads the type they add up to.
 	 */
-	const SectionType base = decomposeSectionType(type).base;
+	const SectionType base = baseTypeOf(shapeOf(type));
 	const bool heading = isHeadingBase(base);
 	const bool list = base == SectionType::TextList;
 
@@ -2912,8 +2912,8 @@ void SectionEditor::rebuildEntryTable(SectionType type, bool rowSubtitles)
 void SectionEditor::writeEntriesToTable(const Section &source)
 {
 	const QSignalBlocker blocker(entryTable);
-	const bool logoMode = sectionUsesLogos(source.type) && sectionUsesEntries(source.type);
-	const bool subtitleColumns = source.type == SectionType::Bridged && source.rowSubtitles;
+	const bool logoMode = source.shape.usesLogos() && source.shape.usesEntries();
+	const bool subtitleColumns = source.type() == SectionType::Bridged && source.rowSubtitles;
 
 	entryTable->setRowCount(source.entries.size());
 	for (int row = 0; row < source.entries.size(); ++row) {
@@ -2928,28 +2928,28 @@ void SectionEditor::writeEntriesToTable(const Section &source)
 		entryTable->setItem(row, entryTable->columnCount() - 1,
 				    new QTableWidgetItem(QString::number(entry.indent)));
 
-		if (logoMode && sectionUsesIcons(source.type)) {
+		if (logoMode && source.shape.usesIcons()) {
 			entryTable->setItem(row, 1, new QTableWidgetItem(entry.text));
 			continue;
 		}
 
 		if (logoMode) {
 			entryTable->setItem(row, 1, new QTableWidgetItem(QString::number(entry.logo.maxHeight)));
-			if (sectionUsesCards(source.type)) {
+			if (source.shape.usesCards()) {
 				entryTable->setItem(row, 2, new QTableWidgetItem(entry.text));
 				entryTable->setItem(row, 3, new QTableWidgetItem(entry.secondaryText));
 			}
 			continue;
 		}
 
-		if (source.type == SectionType::Table) {
+		if (source.type() == SectionType::Table) {
 			for (int column = 1; column < entryTable->columnCount() - 1; ++column)
 				entryTable->setItem(row, column, new QTableWidgetItem(entry.cell(column)));
 			continue;
 		}
 
 		/* A stack's four lines, in the order they are drawn. */
-		if (sectionStacksLines(source.type)) {
+		if (source.shape.stacksLines()) {
 			entryTable->setItem(row, 1, new QTableWidgetItem(entry.secondaryText));
 			entryTable->setItem(row, 2, new QTableWidgetItem(entry.subtitle));
 			entryTable->setItem(row, 3, new QTableWidgetItem(entry.secondarySubtitle));
@@ -2963,15 +2963,15 @@ void SectionEditor::writeEntriesToTable(const Section &source)
 			continue;
 		}
 
-		if (sectionUsesSecondaryText(source.type))
+		if (source.shape.usesSecondaryText())
 			entryTable->setItem(row, 1, new QTableWidgetItem(entry.secondaryText));
 	}
 }
 
 void SectionEditor::readEntriesFromTable(Section *target) const
 {
-	const bool logoMode = sectionUsesLogos(target->type) && sectionUsesEntries(target->type);
-	const bool subtitleColumns = target->type == SectionType::Bridged && target->rowSubtitles;
+	const bool logoMode = target->shape.usesLogos() && target->shape.usesEntries();
+	const bool subtitleColumns = target->type() == SectionType::Bridged && target->rowSubtitles;
 
 	QVector<Entry> entries;
 	entries.reserve(entryTable->rowCount());
@@ -2994,7 +2994,7 @@ void SectionEditor::readEntriesFromTable(Section *target) const
 
 		entry.indent = cell(entryTable->columnCount() - 1).toInt();
 
-		if (logoMode && sectionUsesIcons(target->type)) {
+		if (logoMode && target->shape.usesIcons()) {
 			/* The height an icon is drawn at comes from the text, so the stored one is left alone. */
 			entry.logo.path = cell(0);
 			entry.text = cell(1);
@@ -3002,14 +3002,14 @@ void SectionEditor::readEntriesFromTable(Section *target) const
 			entry.logo.path = cell(0);
 			const int height = cell(1).toInt();
 			entry.logo.maxHeight = height > 0 ? height : 96;
-			if (sectionUsesCards(target->type)) {
+			if (target->shape.usesCards()) {
 				entry.text = cell(2);
 				entry.secondaryText = cell(3);
 			}
-		} else if (target->type == SectionType::Table) {
+		} else if (target->type() == SectionType::Table) {
 			for (int column = 0; column < entryTable->columnCount() - 1; ++column)
 				entry.setCell(column, cell(column));
-		} else if (sectionStacksLines(target->type)) {
+		} else if (target->shape.stacksLines()) {
 			entry.text = cell(0);
 			entry.secondaryText = cell(1);
 			entry.subtitle = cell(2);
@@ -3021,7 +3021,7 @@ void SectionEditor::readEntriesFromTable(Section *target) const
 			entry.secondarySubtitle = cell(3);
 		} else {
 			entry.text = cell(0);
-			if (sectionUsesSecondaryText(target->type))
+			if (target->shape.usesSecondaryText())
 				entry.secondaryText = cell(1);
 		}
 
@@ -3043,10 +3043,10 @@ LogoPlayback SectionEditor::currentLogoPlayback() const
 
 bool SectionEditor::sectionHasAnimatedArt(const Section &source) const
 {
-	if (sectionUsesLogos(source.type) && !source.logo.isEmpty() && logoPathLooksAnimated(source.logo.path))
+	if (source.shape.usesLogos() && !source.logo.isEmpty() && logoPathLooksAnimated(source.logo.path))
 		return true;
 
-	if (sectionUsesLogos(source.type) && sectionUsesEntries(source.type)) {
+	if (source.shape.usesLogos() && source.shape.usesEntries()) {
 		for (const Entry &entry : source.entries) {
 			if (!entry.logo.isEmpty() && logoPathLooksAnimated(entry.logo.path))
 				return true;
@@ -3057,7 +3057,7 @@ bool SectionEditor::sectionHasAnimatedArt(const Section &source) const
 	 * Every stack a divider draws, not only its middle: an end is the same list of pieces and can
 	 * hold a moving mark just as well. The right-hand list counts only while it is the one drawn.
 	 */
-	if (source.type == SectionType::SectionDivider) {
+	if (source.type() == SectionType::SectionDivider) {
 		for (const QString &path : source.divider.imagePaths()) {
 			if (logoPathLooksAnimated(path))
 				return true;
@@ -3342,7 +3342,7 @@ bool backgroundDiffers(const Section &a, const Section &b)
 void SectionEditor::refreshChangedTabs()
 {
 	const Section edited = section();
-	const Section defaults = Section::makeDefault(edited.type);
+	const Section defaults = Section::makeDefault(edited.type());
 
 	const auto mark = [this](EditorTab tab, bool changed) {
 		const int index = static_cast<int>(tab);

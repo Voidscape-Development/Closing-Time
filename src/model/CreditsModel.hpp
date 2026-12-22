@@ -130,27 +130,142 @@ const char *sectionTypeName(SectionType type);
 /* Every section type in the order the designer's "add section" menu should list them. */
 const QVector<SectionType> &allSectionTypes();
 
-/* True when the type renders text through a TextStyle at all. LogoTitle/LogoHeader do not. */
-bool sectionUsesText(SectionType type);
-/* True when the type places one or more logo images. */
-bool sectionUsesLogos(SectionType type);
-/* True when the type holds a list of entries rather than a single line. */
-bool sectionUsesEntries(SectionType type);
-/* True when the type spreads its entries over a configurable number of columns. */
-bool sectionUsesColumns(SectionType type);
 /*
- * True when the type stacks a subtitle under a title -- under each entry's title for the list
- * shapes, under the section's own for the single-heading ones. Either way it is what says that
- * `subtitleGap` and `subtitleFirst` have something to act on.
+ * What a list holds, which with a column count is the whole of what tells the list types apart:
+ * single lines, title/subtitle pairs, logos, stacks of up to four lines, cards (a picture over a
+ * pair), and lines each led by an icon.
  */
-bool sectionUsesSubtitles(SectionType type);
+enum class SectionListContent { Text, Pairs, Logos, Stacks, Cards, Icons };
+
+/* The handful of things a section can be. */
+enum class SectionKind {
+	Heading,
+	List,
+	Bridged,
+	Paragraph,
+	Table,
+	QrCode,
+	Divider,
+	Spacer,
+	Sticky,
+	Group,
+	Row,
+	Action,
+	PageBreak,
+};
+
+/* Whether a heading carries a logo: none, one beside its text, or the logo as the heading itself. */
+enum class SectionLogo { None, Beside, Only };
+
 /*
- * True when the type carries two texts rather than one, whatever it does with them -- the two
- * sides of a bridged row, or a title and the subtitle under it. This is what decides that the
- * entry table has a second column, that a single heading has a subtitle field beside its text,
- * and that the secondary style is worth offering at all.
+ * What a section is made of.
+ *
+ * The thirty-odd section types are not thirty different things: they are a heading, a list and a
+ * few singular kinds, crossed with whether a subtitle is stacked under the heading, whether a logo
+ * sits beside it, what the list holds and whether it runs over columns. A section stores those
+ * answers, and everything that lays one out, edits one or asks what it uses reads them here. A
+ * SectionType is a *name* for one combination -- what the gallery offers, what a file says, what
+ * the default styling is keyed on -- and `shapeOf` and `typeOf` go between the two.
+ *
+ * Two shapes are equal when they are the same type: a switch that means nothing to a kind -- a
+ * list's `subtitle` -- is not a difference.
  */
-bool sectionUsesSecondaryText(SectionType type);
+struct SectionShape {
+	SectionKind kind = SectionKind::Heading;
+	/* Headings: the larger of the two default sizes, a second line under it, and a logo. */
+	bool title = true;
+	bool subtitle = false;
+	SectionLogo logo = SectionLogo::None;
+	/* Lists: what an entry is, and whether they run over `Section::columns` columns. */
+	SectionListContent content = SectionListContent::Text;
+	bool multiColumn = false;
+
+	bool isHeading() const { return kind == SectionKind::Heading; }
+	bool isList() const { return kind == SectionKind::List; }
+	bool holds(SectionListContent what) const { return isList() && content == what; }
+
+	/* Renders text through a TextStyle at all; a logo standing as the heading, or a list of logos, does not. */
+	bool usesText() const;
+	/* Places one or more logo images. */
+	bool usesLogos() const;
+	/* Holds a list of entries rather than a single line. */
+	bool usesEntries() const
+	{
+		return isList() || kind == SectionKind::Bridged || kind == SectionKind::Table;
+	}
+	/* Spreads its entries over a configurable number of columns. */
+	bool usesColumns() const { return isList() && multiColumn; }
+	/*
+	 * Stacks a subtitle under a title -- under each entry's for a list, under the section's own for
+	 * a heading. It is what says that `subtitleGap` and `subtitleFirst` have something to act on.
+	 */
+	bool usesSubtitles() const;
+	/*
+	 * Carries two texts rather than one, whatever it does with them -- the two sides of a bridged
+	 * row, or a title and the subtitle under it.
+	 */
+	bool usesSecondaryText() const { return kind == SectionKind::Bridged || usesSubtitles(); }
+	/* Holds whole sections in `Section::children`: a sticky block, a group, a row. */
+	bool holdsSections() const
+	{
+		return kind == SectionKind::Sticky || kind == SectionKind::Group || kind == SectionKind::Row;
+	}
+	/* A marker: no height, no picture. */
+	bool isMarker() const { return kind == SectionKind::Action || kind == SectionKind::PageBreak; }
+	bool stacksLines() const { return holds(SectionListContent::Stacks); }
+	bool usesCards() const { return holds(SectionListContent::Cards); }
+	bool usesIcons() const { return holds(SectionListContent::Icons); }
+
+	bool operator==(const SectionShape &other) const;
+};
+
+/* The shape a type names, and the type that names a shape. */
+SectionShape shapeOf(SectionType type);
+SectionType typeOf(const SectionShape &shape);
+/* The type a picker offers for the shape: the heading or list it is, with every switch off. */
+SectionType baseTypeOf(const SectionShape &shape);
+
+/* The same questions asked of a type by name. */
+inline bool sectionUsesText(SectionType type)
+{
+	return shapeOf(type).usesText();
+}
+inline bool sectionUsesLogos(SectionType type)
+{
+	return shapeOf(type).usesLogos();
+}
+inline bool sectionUsesEntries(SectionType type)
+{
+	return shapeOf(type).usesEntries();
+}
+inline bool sectionUsesColumns(SectionType type)
+{
+	return shapeOf(type).usesColumns();
+}
+inline bool sectionUsesSubtitles(SectionType type)
+{
+	return shapeOf(type).usesSubtitles();
+}
+inline bool sectionUsesSecondaryText(SectionType type)
+{
+	return shapeOf(type).usesSecondaryText();
+}
+inline bool sectionHoldsSections(SectionType type)
+{
+	return shapeOf(type).holdsSections();
+}
+inline bool sectionStacksLines(SectionType type)
+{
+	return shapeOf(type).stacksLines();
+}
+inline bool sectionUsesCards(SectionType type)
+{
+	return shapeOf(type).usesCards();
+}
+inline bool sectionUsesIcons(SectionType type)
+{
+	return shapeOf(type).usesIcons();
+}
 
 /*
  * Which background slots a section of this type actually draws anything behind, in the order the
@@ -165,26 +280,9 @@ bool sectionUsesSecondaryText(SectionType type);
  */
 QVector<BackgroundSlot> backgroundSlotsFor(SectionType type);
 
-/*
- * What a list holds, which with a column count is the whole of what tells the list types apart:
- * single lines, title/subtitle pairs, logos, stacks of up to four lines, cards (a picture over a
- * pair), and lines each led by an icon.
- */
-enum class SectionListContent { Text, Pairs, Logos, Stacks, Cards, Icons };
-
-/* True for the types that hold whole sections in `Section::children`: a sticky block, a group, a row. */
-bool sectionHoldsSections(SectionType type);
-
 /* The most columns a Table may have, and how deep sections may nest. Counts read off a file. */
 constexpr int kMaxTableColumns = 12;
 constexpr int kMaxSectionDepth = 8;
-
-/* True for the two Stacked list types, whose entries are up to four lines rather than a pair. */
-bool sectionStacksLines(SectionType type);
-/* True for the two Card list types, whose entries are a picture with a pair of lines under it. */
-bool sectionUsesCards(SectionType type);
-/* True for the two Icon list types, whose entries are a line of text led by a small picture. */
-bool sectionUsesIcons(SectionType type);
 
 /* How many lines one entry of a Stacked list can hold. */
 constexpr int kStackLines = 4;
@@ -233,35 +331,6 @@ QrEyeShape qrEyeShapeFromId(const char *id, QrEyeShape fallback = QrEyeShape::Sq
  * the code failing to draw at all.
  */
 int qrCapacityBytes(QrErrorCorrection level);
-
-/*
- * A section type taken apart into the handful of plain answers it stands for.
- *
- * The nineteen shapes of heading and list are not nineteen different things: they are two
- * headings, a list and a bridged row, crossed with whether a subtitle is stacked under it, whether
- * a logo sits beside it, what a list holds, and how many columns it runs over. A picker that
- * offers all of them at once asks one hard question where this asks three easy ones.
- *
- * It lives here rather than in the designer because it is a property of the type table -- the
- * *editor's* decision is which base types to offer -- and because a mapping that has to be exactly
- * reversible is worth a test that can be written without a window on screen.
- */
-struct SectionTypeSwitches {
-	SectionType base = SectionType::Title;
-	/* Headings only. */
-	bool subtitle = false;
-	bool logo = false;
-	bool logoOnly = false;
-	/* Lists only. */
-	SectionListContent content = SectionListContent::Text;
-	bool multiColumn = false;
-};
-
-/* The base type and the switches a type stands for. */
-SectionTypeSwitches decomposeSectionType(SectionType type);
-
-/* And back again: `composeSectionType(decomposeSectionType(t)) == t` for every type. */
-SectionType composeSectionType(const SectionTypeSwitches &switches);
 
 /*
  * Which part of a sticky block is pinned, and to what.
@@ -1131,7 +1200,10 @@ const QrLook *matchingQrLook(const QrDesign &design);
 void applyQrLook(QrDesign &design, const QrLook &look);
 
 struct Section {
-	SectionType type = SectionType::Title;
+	/* What it is made of; see SectionShape. `type()` is the name for it. */
+	SectionShape shape;
+	SectionType type() const { return typeOf(shape); }
+	void setType(SectionType to) { shape = shapeOf(to); }
 
 	/* Shown in the designer's section list only; never rendered. */
 	QString label;

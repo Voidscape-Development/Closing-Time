@@ -78,17 +78,17 @@ CT_SUITE(new_types_table, "The stacked, card and icon lists, the paragraph and t
 	for (SectionType type : {SectionType::StackedList, SectionType::MultiStackedList, SectionType::CardList,
 				 SectionType::MultiCardList, SectionType::IconList, SectionType::MultiIconList}) {
 		const Context context(QString::fromUtf8(sectionTypeId(type)));
-		const SectionTypeSwitches switches = decomposeSectionType(type);
-		check(switches.base == SectionType::TextList, "a new list is picked as a kind of list");
+		const SectionShape switches = shapeOf(type);
+		check(baseTypeOf(switches) == SectionType::TextList, "a new list is picked as a kind of list");
 		checkEq(switches.multiColumn ? 1 : 0, sectionUsesColumns(type) ? 1 : 0,
 			"its column switch is whether it spreads over columns");
 		check(!backgroundSlotsFor(type).contains(BackgroundSlot::Bridge),
 		      "a list of pictures and words draws no leader, so it offers no leader panel");
 	}
 
-	check(decomposeSectionType(SectionType::Paragraph).base == SectionType::Paragraph,
+	check(baseTypeOf(shapeOf(SectionType::Paragraph)) == SectionType::Paragraph,
 	      "a paragraph is a base type of its own");
-	check(decomposeSectionType(SectionType::QrCode).base == SectionType::QrCode, "and so is a QR code");
+	check(baseTypeOf(shapeOf(SectionType::QrCode)) == SectionType::QrCode, "and so is a QR code");
 	check(backgroundSlotsFor(SectionType::QrCode).contains(BackgroundSlot::Logo),
 	      "a QR code can have a card behind it, in the picture slot");
 

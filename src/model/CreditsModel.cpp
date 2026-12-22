@@ -45,82 +45,62 @@ struct SectionTypeInfo {
 	SectionType type;
 	const char *id;
 	const char *name;
-	bool text;
-	bool logos;
-	bool entries;
-	bool columns;
-	bool subtitles;
+	SectionShape shape;
 };
 
-/* Listed in the order the designer's "Add Section" menu presents them. */
+constexpr SectionShape heading(bool title, bool subtitle, SectionLogo logo)
+{
+	return SectionShape{SectionKind::Heading, title, subtitle, logo};
+}
+
+constexpr SectionShape list(SectionListContent content, bool multiColumn)
+{
+	return SectionShape{SectionKind::List, true, false, SectionLogo::None, content, multiColumn};
+}
+
+constexpr SectionShape only(SectionKind kind)
+{
+	return SectionShape{kind};
+}
+
+/*
+ * Every name a shape goes by, in the order the designer's "Add Section" menu presents them. What a
+ * type uses -- text, logos, entries, columns, subtitles -- is asked of its shape, not listed here.
+ */
 const SectionTypeInfo kSectionTypes[] = {
-	{SectionType::Title, "title", "Title", true, false, false, false, false},
-	/*
-	 * The subtitle variants say yes to `subtitles` without saying yes to `entries`: the flag is
-	 * about a subtitle being stacked under a title, which a single heading does as much as a list
-	 * of pairs does, and it is what gives `subtitleGap` and `subtitleFirst` something to act on.
-	 */
-	{SectionType::TitleWithSubtitle, "title_with_subtitle", "Title w/ Subtitle", true, false, false, false, true},
-	{SectionType::TitleWithLogo, "title_with_logo", "Title w/ Logo", true, true, false, false, false},
-	{SectionType::TitleWithSubtitleAndLogo, "title_with_subtitle_logo", "Title w/ Subtitle & Logo", true, true,
-	 false, false, true},
-	{SectionType::LogoTitle, "logo_title", "Logo Title", false, true, false, false, false},
-	{SectionType::Header, "header", "Header", true, false, false, false, false},
-	{SectionType::HeaderWithSubtitle, "header_with_subtitle", "Header w/ Subtitle", true, false, false, false,
-	 true},
-	{SectionType::HeaderWithLogo, "header_with_logo", "Header w/ Logo", true, true, false, false, false},
-	{SectionType::HeaderWithSubtitleAndLogo, "header_with_subtitle_logo", "Header w/ Subtitle & Logo", true, true,
-	 false, false, true},
-	{SectionType::LogoHeader, "logo_header", "Logo Header", false, true, false, false, false},
-	{SectionType::Bridged, "bridged", "Text to Text Bridged", true, false, true, false, false},
-	{SectionType::TextList, "text_list", "Text List", true, false, true, false, false},
-	{SectionType::TitleSubtitleList, "title_subtitle_list", "Title and Subtitle List", true, false, true, false,
-	 true},
-	{SectionType::LogoList, "logo_list", "Logo List", false, true, true, false, false},
-	{SectionType::MultiTextList, "multi_text_list", "Multi-List of Text", true, false, true, true, false},
-	{SectionType::MultiTitleSubtitleList, "multi_title_subtitle_list", "Title and Subtitle Multi-List", true, false,
-	 true, true, true},
-	{SectionType::MultiLogoList, "multi_logo_list", "Multi-List of Logos", false, true, true, true, false},
-	/*
-	 * A stack answers yes to `subtitles` because its second line *is* the subtitle of a pair --
-	 * same field, same style, same `subtitleGap` -- with two more lines under it.
-	 */
-	{SectionType::StackedList, "stacked_list", "Stacked List", true, false, true, false, true},
-	{SectionType::MultiStackedList, "multi_stacked_list", "Stacked Multi-List", true, false, true, true, true},
-	/* A card is a title/subtitle pair with a picture over it, so it says yes to both. */
-	{SectionType::CardList, "card_list", "Image Card List", true, true, true, false, true},
-	{SectionType::MultiCardList, "multi_card_list", "Image Card Multi-List", true, true, true, true, true},
-	{SectionType::IconList, "icon_list", "Icon List", true, true, true, false, false},
-	{SectionType::MultiIconList, "multi_icon_list", "Icon Multi-List", true, true, true, true, false},
-	/*
-	 * Prose and a QR code both set text -- the paragraphs, the code's caption -- and nothing else
-	 * this table asks about. The code itself is neither a logo (there is no file) nor text.
-	 */
-	{SectionType::Paragraph, "paragraph", "Paragraph", true, false, false, false, false},
-	{SectionType::QrCode, "qr_code", "QR Code", true, false, false, false, false},
-	/*
-	 * Every flag is false: a divider has no section text, no section logo and no entry list.
-	 * The text and the logos it can carry live in its own center stack, which is a different
-	 * shape from an entry list and is edited by a table of its own -- so answering yes to any
-	 * of these would hand the divider the rows and the buttons belonging to a list it does not
-	 * have. What it does show is decided by type in SectionEditor::applyTypeVisibility.
-	 */
-	{SectionType::SectionDivider, "section_divider", "Section Divider", false, false, false, false, false},
-	{SectionType::Spacer, "spacer", "Spacer", false, false, false, false, false},
-	/*
-	 * Every flag is false for the same reason a divider's are: a sticky block has no content of
-	 * its own at all. What it holds is whole sections, each of which answers these questions for
-	 * itself, so a block claiming to carry text or a list would be claiming its children's.
-	 */
-	{SectionType::StickyBlock, "sticky_block", "Sticky Ending Block", false, false, false, false, false},
-	/* A marker with no content at all: it is the actions it runs. */
-	{SectionType::Action, "action", "Action", false, false, false, false, false},
-	/* Another marker, read only by a roll played as pages. */
-	{SectionType::PageBreak, "page_break", "Page Break", false, false, false, false, false},
-	/* Containers answer no to everything, as a sticky block does: what they hold answers for itself. */
-	{SectionType::Group, "group", "Group", false, false, false, false, false},
-	{SectionType::Row, "row", "Side by Side", false, false, false, false, false},
-	{SectionType::Table, "table", "Table", true, false, true, false, false},
+	{SectionType::Title, "title", "Title", heading(true, false, SectionLogo::None)},
+	{SectionType::TitleWithSubtitle, "title_with_subtitle", "Title w/ Subtitle", heading(true, true, SectionLogo::None)},
+	{SectionType::TitleWithLogo, "title_with_logo", "Title w/ Logo", heading(true, false, SectionLogo::Beside)},
+	{SectionType::TitleWithSubtitleAndLogo, "title_with_subtitle_logo", "Title w/ Subtitle & Logo", heading(true, true, SectionLogo::Beside)},
+	{SectionType::LogoTitle, "logo_title", "Logo Title", heading(true, false, SectionLogo::Only)},
+	{SectionType::Header, "header", "Header", heading(false, false, SectionLogo::None)},
+	{SectionType::HeaderWithSubtitle, "header_with_subtitle", "Header w/ Subtitle", heading(false, true, SectionLogo::None)},
+	{SectionType::HeaderWithLogo, "header_with_logo", "Header w/ Logo", heading(false, false, SectionLogo::Beside)},
+	{SectionType::HeaderWithSubtitleAndLogo, "header_with_subtitle_logo", "Header w/ Subtitle & Logo", heading(false, true, SectionLogo::Beside)},
+	{SectionType::LogoHeader, "logo_header", "Logo Header", heading(false, false, SectionLogo::Only)},
+	{SectionType::Bridged, "bridged", "Text to Text Bridged", only(SectionKind::Bridged)},
+	{SectionType::TextList, "text_list", "Text List", list(SectionListContent::Text, false)},
+	{SectionType::TitleSubtitleList, "title_subtitle_list", "Title and Subtitle List", list(SectionListContent::Pairs, false)},
+	{SectionType::LogoList, "logo_list", "Logo List", list(SectionListContent::Logos, false)},
+	{SectionType::MultiTextList, "multi_text_list", "Multi-List of Text", list(SectionListContent::Text, true)},
+	{SectionType::MultiTitleSubtitleList, "multi_title_subtitle_list", "Title and Subtitle Multi-List", list(SectionListContent::Pairs, true)},
+	{SectionType::MultiLogoList, "multi_logo_list", "Multi-List of Logos", list(SectionListContent::Logos, true)},
+	{SectionType::StackedList, "stacked_list", "Stacked List", list(SectionListContent::Stacks, false)},
+	{SectionType::MultiStackedList, "multi_stacked_list", "Stacked Multi-List", list(SectionListContent::Stacks, true)},
+	{SectionType::CardList, "card_list", "Image Card List", list(SectionListContent::Cards, false)},
+	{SectionType::MultiCardList, "multi_card_list", "Image Card Multi-List", list(SectionListContent::Cards, true)},
+	{SectionType::IconList, "icon_list", "Icon List", list(SectionListContent::Icons, false)},
+	{SectionType::MultiIconList, "multi_icon_list", "Icon Multi-List", list(SectionListContent::Icons, true)},
+	{SectionType::Paragraph, "paragraph", "Paragraph", only(SectionKind::Paragraph)},
+	{SectionType::QrCode, "qr_code", "QR Code", only(SectionKind::QrCode)},
+	{SectionType::SectionDivider, "section_divider", "Section Divider", only(SectionKind::Divider)},
+	{SectionType::Spacer, "spacer", "Spacer", only(SectionKind::Spacer)},
+	{SectionType::StickyBlock, "sticky_block", "Sticky Ending Block", only(SectionKind::Sticky)},
+	{SectionType::Action, "action", "Action", only(SectionKind::Action)},
+	{SectionType::PageBreak, "page_break", "Page Break", only(SectionKind::PageBreak)},
+	{SectionType::Group, "group", "Group", only(SectionKind::Group)},
+	{SectionType::Row, "row", "Side by Side", only(SectionKind::Row)},
+	{SectionType::Table, "table", "Table", only(SectionKind::Table)},
 };
 
 const SectionTypeInfo &sectionTypeInfo(SectionType type)
@@ -235,34 +215,78 @@ const QVector<SectionType> &allSectionTypes()
 	return types;
 }
 
-bool sectionUsesText(SectionType type)
+SectionShape shapeOf(SectionType type)
 {
-	return sectionTypeInfo(type).text;
+	return sectionTypeInfo(type).shape;
 }
 
-bool sectionUsesLogos(SectionType type)
+SectionType typeOf(const SectionShape &shape)
 {
-	return sectionTypeInfo(type).logos;
+	if (shape.isHeading()) {
+		if (shape.logo == SectionLogo::Only)
+			return shape.title ? SectionType::LogoTitle : SectionType::LogoHeader;
+		if (shape.subtitle && shape.logo == SectionLogo::Beside)
+			return shape.title ? SectionType::TitleWithSubtitleAndLogo
+					   : SectionType::HeaderWithSubtitleAndLogo;
+		if (shape.subtitle)
+			return shape.title ? SectionType::TitleWithSubtitle : SectionType::HeaderWithSubtitle;
+		if (shape.logo == SectionLogo::Beside)
+			return shape.title ? SectionType::TitleWithLogo : SectionType::HeaderWithLogo;
+		return shape.title ? SectionType::Title : SectionType::Header;
+	}
+
+	/* Every other name is its kind, and a list's is its kind, what it holds and whether it has columns. */
+	for (const auto &info : kSectionTypes) {
+		if (info.shape.kind == shape.kind &&
+		    (!shape.isList() ||
+		     (info.shape.content == shape.content && info.shape.multiColumn == shape.multiColumn)))
+			return info.type;
+	}
+	return SectionType::Title;
 }
 
-bool sectionUsesEntries(SectionType type)
+SectionType baseTypeOf(const SectionShape &shape)
 {
-	return sectionTypeInfo(type).entries;
+	if (shape.isHeading())
+		return shape.title ? SectionType::Title : SectionType::Header;
+	return shape.isList() ? SectionType::TextList : typeOf(shape);
 }
 
-bool sectionUsesColumns(SectionType type)
+bool SectionShape::operator==(const SectionShape &other) const
 {
-	return sectionTypeInfo(type).columns;
+	return typeOf(*this) == typeOf(other);
 }
 
-bool sectionUsesSubtitles(SectionType type)
+bool SectionShape::usesText() const
 {
-	return sectionTypeInfo(type).subtitles;
+	switch (kind) {
+	case SectionKind::Heading:
+		return logo != SectionLogo::Only;
+	case SectionKind::List:
+		return content != SectionListContent::Logos;
+	case SectionKind::Bridged:
+	case SectionKind::Paragraph:
+	case SectionKind::Table:
+	case SectionKind::QrCode:
+		return true;
+	default:
+		return false;
+	}
 }
 
-bool sectionHoldsSections(SectionType type)
+bool SectionShape::usesLogos() const
 {
-	return type == SectionType::StickyBlock || type == SectionType::Group || type == SectionType::Row;
+	if (isHeading())
+		return logo != SectionLogo::None;
+	return holds(SectionListContent::Logos) || usesCards() || usesIcons();
+}
+
+bool SectionShape::usesSubtitles() const
+{
+	/* A stack's second line *is* the subtitle of a pair, and a card is a pair with a picture over it. */
+	if (isHeading())
+		return subtitle && logo != SectionLogo::Only;
+	return holds(SectionListContent::Pairs) || stacksLines() || usesCards();
 }
 
 const char *entrySortId(EntrySort sort)
@@ -403,21 +427,6 @@ QString withoutMarks(const QString &text)
 			out += c;
 	}
 	return out;
-}
-
-bool sectionStacksLines(SectionType type)
-{
-	return type == SectionType::StackedList || type == SectionType::MultiStackedList;
-}
-
-bool sectionUsesCards(SectionType type)
-{
-	return type == SectionType::CardList || type == SectionType::MultiCardList;
-}
-
-bool sectionUsesIcons(SectionType type)
-{
-	return type == SectionType::IconList || type == SectionType::MultiIconList;
 }
 
 const char *qrErrorCorrectionId(QrErrorCorrection level)
@@ -656,15 +665,10 @@ bool sectionStacksSubtitles(const Section &section)
 	 * A bridged row is the one shape whose subtitles are a choice rather than a property of the
 	 * type, so it is the one that has to be asked about the section rather than about the type.
 	 */
-	if (section.type == SectionType::Bridged)
+	if (section.type() == SectionType::Bridged)
 		return section.rowSubtitles;
 
-	return sectionUsesSubtitles(section.type);
-}
-
-bool sectionUsesSecondaryText(SectionType type)
-{
-	return type == SectionType::Bridged || sectionUsesSubtitles(type);
+	return section.shape.usesSubtitles();
 }
 
 QVector<BackgroundSlot> backgroundSlotsFor(SectionType type)
@@ -728,129 +732,6 @@ QVector<BackgroundSlot> backgroundSlotsFor(SectionType type)
 		used.append(BackgroundSlot::Bridge);
 
 	return used;
-}
-
-SectionTypeSwitches decomposeSectionType(SectionType type)
-{
-	SectionTypeSwitches switches;
-
-	switch (type) {
-	case SectionType::Title:
-	case SectionType::TitleWithSubtitle:
-	case SectionType::TitleWithLogo:
-	case SectionType::TitleWithSubtitleAndLogo:
-	case SectionType::LogoTitle:
-		switches.base = SectionType::Title;
-		break;
-
-	case SectionType::Header:
-	case SectionType::HeaderWithSubtitle:
-	case SectionType::HeaderWithLogo:
-	case SectionType::HeaderWithSubtitleAndLogo:
-	case SectionType::LogoHeader:
-		switches.base = SectionType::Header;
-		break;
-
-	case SectionType::TextList:
-	case SectionType::TitleSubtitleList:
-	case SectionType::LogoList:
-	case SectionType::MultiTextList:
-	case SectionType::MultiTitleSubtitleList:
-	case SectionType::MultiLogoList:
-	case SectionType::StackedList:
-	case SectionType::MultiStackedList:
-	case SectionType::CardList:
-	case SectionType::MultiCardList:
-	case SectionType::IconList:
-	case SectionType::MultiIconList:
-		switches.base = SectionType::TextList;
-		break;
-
-	default:
-		/* Every other type is its own base and carries no switches at all. */
-		switches.base = type;
-		return switches;
-	}
-
-	if (switches.base == SectionType::TextList) {
-		switch (type) {
-		case SectionType::TitleSubtitleList:
-		case SectionType::MultiTitleSubtitleList:
-			switches.content = SectionListContent::Pairs;
-			break;
-		case SectionType::LogoList:
-		case SectionType::MultiLogoList:
-			switches.content = SectionListContent::Logos;
-			break;
-		case SectionType::StackedList:
-		case SectionType::MultiStackedList:
-			switches.content = SectionListContent::Stacks;
-			break;
-		case SectionType::CardList:
-		case SectionType::MultiCardList:
-			switches.content = SectionListContent::Cards;
-			break;
-		case SectionType::IconList:
-		case SectionType::MultiIconList:
-			switches.content = SectionListContent::Icons;
-			break;
-		default:
-			switches.content = SectionListContent::Text;
-			break;
-		}
-
-		switches.multiColumn = sectionUsesColumns(type);
-		return switches;
-	}
-
-	/*
-	 * A heading is either a logo or words, so "logo only" is the absence of text rather than a
-	 * flag of its own -- which is what keeps the two switches from ever both being on.
-	 */
-	switches.logoOnly = sectionUsesLogos(type) && !sectionUsesText(type);
-	switches.logo = sectionUsesLogos(type) && sectionUsesText(type);
-	switches.subtitle = sectionUsesSubtitles(type);
-
-	return switches;
-}
-
-SectionType composeSectionType(const SectionTypeSwitches &switches)
-{
-	const bool title = switches.base == SectionType::Title;
-
-	if (title || switches.base == SectionType::Header) {
-		if (switches.logoOnly)
-			return title ? SectionType::LogoTitle : SectionType::LogoHeader;
-		if (switches.subtitle && switches.logo)
-			return title ? SectionType::TitleWithSubtitleAndLogo : SectionType::HeaderWithSubtitleAndLogo;
-		if (switches.subtitle)
-			return title ? SectionType::TitleWithSubtitle : SectionType::HeaderWithSubtitle;
-		if (switches.logo)
-			return title ? SectionType::TitleWithLogo : SectionType::HeaderWithLogo;
-
-		return title ? SectionType::Title : SectionType::Header;
-	}
-
-	if (switches.base == SectionType::TextList) {
-		switch (switches.content) {
-		case SectionListContent::Pairs:
-			return switches.multiColumn ? SectionType::MultiTitleSubtitleList
-						    : SectionType::TitleSubtitleList;
-		case SectionListContent::Logos:
-			return switches.multiColumn ? SectionType::MultiLogoList : SectionType::LogoList;
-		case SectionListContent::Stacks:
-			return switches.multiColumn ? SectionType::MultiStackedList : SectionType::StackedList;
-		case SectionListContent::Cards:
-			return switches.multiColumn ? SectionType::MultiCardList : SectionType::CardList;
-		case SectionListContent::Icons:
-			return switches.multiColumn ? SectionType::MultiIconList : SectionType::IconList;
-		case SectionListContent::Text:
-		default:
-			return switches.multiColumn ? SectionType::MultiTextList : SectionType::TextList;
-		}
-	}
-
-	return switches.base;
 }
 
 const char *playbackModeId(PlaybackMode mode)
@@ -1588,7 +1469,7 @@ TextStyle loadStyle(obs_data_t *data, const char *key, const TextStyle &otherwis
 
 void Section::save(obs_data_t *data) const
 {
-	obs_data_set_string(data, "type", sectionTypeId(type));
+	obs_data_set_string(data, "type", sectionTypeId(type()));
 	saveFields(sectionFields(), *this, data);
 
 	saveObject(data, "secondary_style", secondaryStyle);
@@ -1637,7 +1518,7 @@ void Section::save(obs_data_t *data) const
 
 void Section::load(obs_data_t *data)
 {
-	type = sectionTypeFromId(obs_data_get_string(data, "type"), SectionType::Title);
+	setType(sectionTypeFromId(obs_data_get_string(data, "type"), SectionType::Title));
 	loadFields(sectionFields(), *this, data);
 	if (bridgeThickness <= 0.0)
 		bridgeThickness = 4.0;
@@ -1700,7 +1581,7 @@ void Section::load(obs_data_t *data)
 Section Section::makeDefault(SectionType type)
 {
 	Section section;
-	section.type = type;
+	section.setType(type);
 
 	switch (type) {
 	case SectionType::Title:
@@ -2076,7 +1957,7 @@ QString Section::displayLabel() const
 	if (!label.isEmpty())
 		return label;
 
-	switch (type) {
+	switch (type()) {
 	case SectionType::Title:
 	case SectionType::TitleWithSubtitle:
 	case SectionType::TitleWithLogo:
@@ -2090,11 +1971,11 @@ QString Section::displayLabel() const
 		 * the line the eye lands on, and falling back to the subtitle would put the smaller of
 		 * the two lines in the list for a heading whose title is still to be typed.
 		 */
-		return text.isEmpty() ? QString::fromUtf8(sectionTypeName(type)) : text;
+		return text.isEmpty() ? QString::fromUtf8(sectionTypeName(type())) : text;
 
 	case SectionType::LogoTitle:
 	case SectionType::LogoHeader:
-		return logo.isEmpty() ? QString::fromUtf8(sectionTypeName(type))
+		return logo.isEmpty() ? QString::fromUtf8(sectionTypeName(type()))
 				      : QFileInfo(logo.path).completeBaseName();
 
 	case SectionType::SectionDivider: {
@@ -2119,8 +2000,8 @@ QString Section::displayLabel() const
 				break;
 		}
 		return line == DividerShape::None
-			       ? QString::fromUtf8(sectionTypeName(type))
-			       : QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type)),
+			       ? QString::fromUtf8(sectionTypeName(type()))
+			       : QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type())),
 							       QString::fromUtf8(dividerShapeName(line)));
 	}
 
@@ -2128,21 +2009,21 @@ QString Section::displayLabel() const
 		/* Named by its opening words, which is what a reader will recognize it by. */
 		const QString opening = text.simplified();
 		if (opening.isEmpty())
-			return QString::fromUtf8(sectionTypeName(type));
+			return QString::fromUtf8(sectionTypeName(type()));
 		return opening.size() > 32 ? opening.left(31) + QChar(0x2026) : opening;
 	}
 
 	case SectionType::QrCode:
 		return qrText.isEmpty()
-			       ? QString::fromUtf8(sectionTypeName(type))
-			       : QStringLiteral("%1: %2").arg(QString::fromUtf8(sectionTypeName(type)), qrText);
+			       ? QString::fromUtf8(sectionTypeName(type()))
+			       : QStringLiteral("%1: %2").arg(QString::fromUtf8(sectionTypeName(type())), qrText);
 
 	case SectionType::Spacer:
-		return QStringLiteral("%1 (%2 px)").arg(QString::fromUtf8(sectionTypeName(type))).arg(spacerHeight);
+		return QStringLiteral("%1 (%2 px)").arg(QString::fromUtf8(sectionTypeName(type()))).arg(spacerHeight);
 
 	case SectionType::Action: {
 		/* Named by what it does, since that is the only thing about it there is to tell apart. */
-		const QString name = QString::fromUtf8(sectionTypeName(type));
+		const QString name = QString::fromUtf8(sectionTypeName(type()));
 		if (actions.isEmpty())
 			return QStringLiteral("%1 (none)").arg(name);
 		if (actions.size() == 1)
@@ -2151,7 +2032,7 @@ QString Section::displayLabel() const
 	}
 
 	case SectionType::PageBreak:
-		return QString::fromUtf8(sectionTypeName(type));
+		return QString::fromUtf8(sectionTypeName(type()));
 
 	case SectionType::Group:
 	case SectionType::Row:
@@ -2161,14 +2042,14 @@ QString Section::displayLabel() const
 		 * content, and the children are indented under it saying the same thing in more detail.
 		 */
 		return QStringLiteral("%1 (%2)")
-			.arg(QString::fromUtf8(sectionTypeName(type)))
+			.arg(QString::fromUtf8(sectionTypeName(type())))
 			.arg(static_cast<int>(children.size()));
 
 	default:
 		break;
 	}
 
-	return QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type))).arg(entries.size());
+	return QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type()))).arg(entries.size());
 }
 
 QString Document::variableValue(const QString &name) const
@@ -2237,16 +2118,16 @@ bool isBlank(const QString &text)
 /* Whether a section has anything to show, for SectionCondition::HasContent. */
 bool hasContent(const Section &section)
 {
-	if (sectionHoldsSections(section.type)) {
+	if (section.shape.holdsSections()) {
 		/* Judged by its lists when it has any, so a heading does not keep an empty list's group. */
 		bool lists = false, listed = false, other = false;
 		const std::function<void(const Section &)> walk = [&](const Section &parent) {
 			for (const Section &child : parent.children) {
 				if (!child.visible)
 					continue;
-				if (sectionHoldsSections(child.type)) {
+				if (child.shape.holdsSections()) {
 					walk(child);
-				} else if (sectionUsesEntries(child.type)) {
+				} else if (child.shape.usesEntries()) {
 					lists = true;
 					listed = listed || hasContent(child);
 				} else {
@@ -2257,17 +2138,17 @@ bool hasContent(const Section &section)
 		walk(section);
 		return lists ? listed : other;
 	}
-	if (sectionUsesEntries(section.type)) {
+	if (section.shape.usesEntries()) {
 		return std::any_of(section.entries.begin(), section.entries.end(), [](const Entry &entry) {
 			return !entry.logo.isEmpty() || !isBlank(entry.text) || !isBlank(entry.secondaryText) ||
 			       !isBlank(entry.subtitle) || !isBlank(entry.secondarySubtitle);
 		});
 	}
-	if (section.type == SectionType::QrCode)
+	if (section.type() == SectionType::QrCode)
 		return !section.qrText.trimmed().isEmpty();
-	if (sectionUsesText(section.type))
+	if (section.shape.usesText())
 		return !isBlank(section.text) || !isBlank(section.secondaryText);
-	return !sectionUsesLogos(section.type) || !section.logo.isEmpty();
+	return !section.shape.usesLogos() || !section.logo.isEmpty();
 }
 
 /* What a list is sorted by. A surname sorts ahead of the rest of the name it ends. */
@@ -2737,13 +2618,13 @@ QVector<FontUse> Document::usedFonts() const
 		 * than assumed: reporting a font for a roll whose every divider is pure artwork
 		 * would send the user hunting for a substitution that never happened.
 		 */
-		const bool dividerText = section.type == SectionType::SectionDivider && section.divider.hasText();
+		const bool dividerText = section.type() == SectionType::SectionDivider && section.divider.hasText();
 
-		if (!sectionUsesText(section.type) && !dividerText)
+		if (!section.shape.usesText() && !dividerText)
 			return;
 
 		/* A code with no caption draws no text at all. */
-		if (section.type == SectionType::QrCode && section.text.isEmpty())
+		if (section.type() == SectionType::QrCode && section.text.isEmpty())
 			return;
 
 		consider(effectiveStyle(section));
@@ -2754,13 +2635,13 @@ QVector<FontUse> Document::usedFonts() const
 		 * they are drawn only when the section turns them on, and a family reported for a
 		 * roll that never draws it is a font hunt with nothing at the end of it.
 		 */
-		if (sectionStacksSubtitles(section) && section.type == SectionType::Bridged) {
+		if (sectionStacksSubtitles(section) && section.type() == SectionType::Bridged) {
 			consider(effectiveRowSubtitleStyle(section));
 			consider(effectiveRowSecondarySubtitleStyle(section));
 		}
 
 		/* A stack's third and fourth lines, the same two styles, drawn whenever they hold text. */
-		if (sectionStacksLines(section.type)) {
+		if (section.shape.stacksLines()) {
 			const auto holds = [&section](QString Entry::*field) {
 				return std::any_of(section.entries.cbegin(), section.entries.cend(),
 						   [field](const Entry &entry) { return !(entry.*field).isEmpty(); });
