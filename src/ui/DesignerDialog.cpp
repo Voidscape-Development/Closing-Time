@@ -1001,8 +1001,8 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	preview->setCaches(logos, animations);
 	previewBodyLayout->addWidget(preview, 1);
 	/* A click on a section in the pane selects it in the list, so a long roll is edited from where it is seen. */
-	connect(preview, &PreviewWidget::sectionClicked, this, [this](int section) {
-		const QModelIndex row = rowFor(SectionPath{{section}});
+	connect(preview, &PreviewWidget::sectionClicked, this, [this](const QVector<int> &section) {
+		const QModelIndex row = rowFor(SectionPath{section});
 		if (row.isValid())
 			sectionList->setCurrentIndex(row);
 	});
@@ -1755,25 +1755,9 @@ void DesignerDialog::sectionChanged(const SectionPath &path)
 
 void DesignerDialog::highlightCurrentSection()
 {
-	if (!currentPath.isValid()) {
-		preview->setHighlightedSection(-1);
-		return;
-	}
-
-	/* Named after what the preview outlines, which for a child is the whole of what holds it. */
-	const int index = highlightFor(currentPath);
-	const Section *outlined = sectionAt(SectionPath{{index}});
-	preview->setHighlightedSection(index, outlined ? outlined->displayLabel() : QString());
-}
-
-int DesignerDialog::highlightFor(const SectionPath &path) const
-{
-	/*
-	 * The overlay and the preview know sections by their top-level index -- a child is drawn as
-	 * part of its block's picture and has no box of its own out there -- so selecting a child
-	 * highlights the block it belongs to.
-	 */
-	return path.steps.value(0, -1);
+	/* The layout knows every section by its path, nested ones included, so the outline is the selection's own. */
+	const Section *outlined = sectionAt(currentPath);
+	preview->setHighlightedSection(currentPath.steps, outlined ? outlined->displayLabel() : QString());
 }
 
 void DesignerDialog::refreshSectionList(SectionPath select)

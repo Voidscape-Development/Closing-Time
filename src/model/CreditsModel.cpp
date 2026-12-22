@@ -1462,407 +1462,190 @@ void Section::clearBackground(BackgroundSlot slot)
 	}
 }
 
+const QVector<Field<Section>> &sectionFields()
+{
+	using S = Section;
+	constexpr double kAny = 1e9;
+	constexpr int kMany = 1 << 30;
+	static const QVector<Field<S>> fields = {
+		value("label", &S::label),
+		value("text", &S::text),
+		value("secondary_text", &S::secondaryText),
+		value("visible", &S::visible),
+		object("logo", &S::logo),
+		choice("logo_side", &S::logoSide, logoSideId, logoSideFromId, 2),
+		choice("logo_placement", &S::logoPlacement, logoPlacementId, logoPlacementFromId, 3),
+		value("logo_gap", &S::logoGap),
+
+		choice("bridge_type", &S::bridgeType, bridgeTypeId, bridgeTypeFromId),
+		value("bridge", &S::bridge),
+		value("bridge_svg", &S::bridgeSvg),
+		value("bridge_thickness", &S::bridgeThickness),
+		value("bridge_offset", &S::bridgeOffset),
+		value("bridge_gap", &S::bridgeGap, 0.0, kAny),
+		value("bridge_min_gap", &S::bridgeMinGap, 0.0, kAny),
+		value("bridge_tint", &S::bridgeTint),
+		choice("bridge_fill", &S::bridgeFill, bridgeFillId, bridgeFillFromId, 3),
+		choice("bridge_sizing", &S::bridgeSizing, bridgeSizingId, bridgeSizingFromId, 2),
+		value("bridge_split", &S::bridgeSplit, 0.0, 1.0),
+		choice("bridge_row_align", &S::bridgeRowAlign, hAlignId, hAlignFromId, 3),
+		value("bridge_span_empty", &S::bridgeSpanEmpty),
+		value("row_subtitles", &S::rowSubtitles),
+
+		value("table_header", &S::tableHeader),
+		choice("entry_sort", &S::entrySort, entrySortId, entrySortFromId, 3),
+		choice("entry_sort_key", &S::entrySortKey, entrySortKeyId, entrySortKeyFromId, 3),
+		value("dedupe_entries", &S::dedupeEntries),
+		value("balance_columns", &S::balanceColumns),
+		value("import_source", &S::importSource),
+		value("import_header", &S::importHeader),
+		choice("cell_align", &S::cellAlign, stickyAnchorId, stickyAnchorFromId, 3),
+		choice("condition", &S::condition, sectionConditionId, sectionConditionFromId, 4),
+		value("condition_variable", &S::conditionVariable),
+
+		value("columns", &S::columns, 1, kMany),
+		value("column_gap", &S::columnGap),
+		value("entry_gap", &S::entryGap, 0, kMany),
+		value("subtitle_gap", &S::subtitleGap, 0, kMany),
+		value("subtitle_first", &S::subtitleFirst),
+		value("fill_across", &S::fillAcross),
+		value("padding_top", &S::paddingTop),
+		value("padding_bottom", &S::paddingBottom),
+		value("margin_x", &S::marginX),
+		value("content_offset_x", &S::contentOffsetX),
+		value("indent_step", &S::indentStep),
+		value("section_width", &S::sectionWidth, 0.0, 1.0),
+		choice("section_align", &S::sectionAlign, hAlignId, hAlignFromId, 3),
+		value("spacer_height", &S::spacerHeight, 0, kMany),
+		value("paragraph_gap", &S::paragraphGap, 0, 4096),
+		value("justify_text", &S::justifyText),
+
+		value("qr_text", &S::qrText),
+		value("qr_size", &S::qrSize, 21, 8192),
+		value("qr_quiet_zone", &S::qrQuietZone, 0, 16),
+		choice("qr_error_correction", &S::qrErrorCorrection, qrErrorCorrectionId, qrErrorCorrectionFromId, 4),
+		value("qr_foreground", &S::qrForeground),
+		value("qr_background", &S::qrBackground),
+		object("qr_design", &S::qrDesign),
+		value("icon_scale", &S::iconScale, 0.1, 10.0),
+
+		choice("sticky_entrance", &S::stickyEntrance, stickyEntranceId, stickyEntranceFromId, 2),
+		value("sticky_fade_in", &S::stickyFadeIn, 0.0, kAny),
+		choice("sticky_anchor", &S::stickyAnchor, stickyAnchorId, stickyAnchorFromId, 3),
+		value("sticky_canvas_position", &S::stickyCanvasPosition, 0.0, 1.0),
+		value("sticky_offset", &S::stickyOffset),
+		value("sticky_hold", &S::stickyHold, 0.0, kAny),
+		value("sticky_hold_forever", &S::stickyHoldForever),
+		choice("sticky_release", &S::stickyRelease, stickyReleaseId, stickyReleaseFromId),
+		value("action_line", &S::actionLine, 0.0, 1.0),
+
+		value("use_secondary_style", &S::useSecondaryStyle),
+		value("use_bridge_style", &S::useBridgeStyle),
+		value("style_preset", &S::stylePresetName),
+		value("secondary_style_preset", &S::secondaryStylePresetName),
+		value("bridge_style_preset", &S::bridgeStylePresetName),
+		value("row_subtitle_style_preset", &S::rowSubtitleStylePresetName),
+		value("row_secondary_subtitle_style_preset", &S::rowSecondarySubtitleStylePresetName),
+		object("style", &S::style),
+	};
+	return fields;
+}
+
+namespace {
+
+/* A list of things that save themselves, one object each. Nothing is written for an empty one. */
+template<typename List> void saveList(obs_data_t *data, const char *key, const List &list)
+{
+	if (list.empty())
+		return;
+	OBSDataArrayAutoRelease array = obs_data_array_create();
+	for (const auto &item : list) {
+		OBSDataAutoRelease entry = obs_data_create();
+		item.save(entry);
+		obs_data_array_push_back(array, entry);
+	}
+	obs_data_set_array(data, key, array);
+}
+
+void saveObject(obs_data_t *data, const char *key, const TextStyle &style)
+{
+	OBSDataAutoRelease inner = obs_data_create();
+	style.save(inner);
+	obs_data_set_obj(data, key, inner);
+}
+
+/* A style that was saved, or the one a roll from before it existed would have drawn with. */
+TextStyle loadStyle(obs_data_t *data, const char *key, const TextStyle &otherwise)
+{
+	OBSDataAutoRelease inner = obs_data_get_obj(data, key);
+	TextStyle style = otherwise;
+	if (inner)
+		style.load(inner);
+	return style;
+}
+
+} // namespace
+
 void Section::save(obs_data_t *data) const
 {
 	obs_data_set_string(data, "type", sectionTypeId(type));
-	obs_data_set_string(data, "label", label.toUtf8().constData());
-	obs_data_set_string(data, "text", text.toUtf8().constData());
-	obs_data_set_string(data, "secondary_text", secondaryText.toUtf8().constData());
-	obs_data_set_string(data, "logo_side", logoSideId(logoSide));
-	obs_data_set_string(data, "logo_placement", logoPlacementId(logoPlacement));
-	obs_data_set_int(data, "logo_gap", logoGap);
-	obs_data_set_string(data, "bridge_type", bridgeTypeId(bridgeType));
-	obs_data_set_string(data, "bridge", bridge.toUtf8().constData());
-	obs_data_set_string(data, "bridge_svg", bridgeSvg.toUtf8().constData());
-	obs_data_set_double(data, "bridge_thickness", bridgeThickness);
-	obs_data_set_double(data, "bridge_offset", bridgeOffset);
-	obs_data_set_double(data, "bridge_gap", bridgeGap);
-	obs_data_set_double(data, "bridge_min_gap", bridgeMinGap);
-	obs_data_set_bool(data, "bridge_tint", bridgeTint);
-	obs_data_set_string(data, "bridge_fill", bridgeFillId(bridgeFill));
-	obs_data_set_string(data, "bridge_sizing", bridgeSizingId(bridgeSizing));
-	obs_data_set_double(data, "bridge_split", bridgeSplit);
-	obs_data_set_string(data, "bridge_row_align", hAlignId(bridgeRowAlign));
-	obs_data_set_bool(data, "bridge_span_empty", bridgeSpanEmpty);
-	obs_data_set_bool(data, "row_subtitles", rowSubtitles);
-	/*
-	 * Under one object of its own, which is how an older reader tells a divider in the new shape
-	 * from one written with the fixed slots: see Divider::fromLegacy.
-	 */
+	saveFields(sectionFields(), *this, data);
+
+	saveObject(data, "secondary_style", secondaryStyle);
+	saveObject(data, "bridge_style", bridgeStyle);
+	saveObject(data, "row_subtitle_style", rowSubtitleStyle);
+	saveObject(data, "row_secondary_subtitle_style", rowSecondarySubtitleStyle);
 	{
 		OBSDataAutoRelease dividerData = obs_data_create();
 		divider.save(dividerData);
 		obs_data_set_obj(data, "divider", dividerData);
 	}
-	if (!tableColumns.isEmpty()) {
-		saveArray(
-			data, "table_columns", tableColumns.size(),
-			[](obs_data_t *item, int index, const void *context) {
-				const TableColumn &column =
-					static_cast<const QVector<TableColumn> *>(context)->at(index);
-				obs_data_set_string(item, "header", column.header.toUtf8().constData());
-				obs_data_set_string(item, "align", hAlignId(column.align));
-				obs_data_set_double(item, "weight", column.weight);
-			},
-			&tableColumns);
-	}
-	obs_data_set_bool(data, "table_header", tableHeader);
-	obs_data_set_string(data, "entry_sort", entrySortId(entrySort));
-	obs_data_set_string(data, "entry_sort_key", entrySortKeyId(entrySortKey));
-	obs_data_set_bool(data, "dedupe_entries", dedupeEntries);
-	obs_data_set_bool(data, "balance_columns", balanceColumns);
-	obs_data_set_string(data, "import_source", importSource.toUtf8().constData());
+
 	saveStrings(data, "import_mapping", importMapping);
-	obs_data_set_bool(data, "import_header", importHeader);
-	obs_data_set_string(data, "cell_align", stickyAnchorId(cellAlign));
-	obs_data_set_string(data, "condition", sectionConditionId(condition));
-	obs_data_set_string(data, "condition_variable", conditionVariable.toUtf8().constData());
-
-	obs_data_set_int(data, "columns", columns);
-	obs_data_set_int(data, "column_gap", columnGap);
-	obs_data_set_int(data, "entry_gap", entryGap);
-	obs_data_set_int(data, "subtitle_gap", subtitleGap);
-	obs_data_set_bool(data, "subtitle_first", subtitleFirst);
-	obs_data_set_bool(data, "fill_across", fillAcross);
-	obs_data_set_int(data, "padding_top", paddingTop);
-	obs_data_set_int(data, "padding_bottom", paddingBottom);
-	obs_data_set_int(data, "margin_x", marginX);
-	obs_data_set_int(data, "content_offset_x", contentOffsetX);
-	obs_data_set_int(data, "indent_step", indentStep);
-	obs_data_set_double(data, "section_width", sectionWidth);
-	obs_data_set_string(data, "section_align", hAlignId(sectionAlign));
-	obs_data_set_int(data, "spacer_height", spacerHeight);
-	obs_data_set_int(data, "paragraph_gap", paragraphGap);
-	obs_data_set_bool(data, "justify_text", justifyText);
-	obs_data_set_string(data, "qr_text", qrText.toUtf8().constData());
-	obs_data_set_int(data, "qr_size", qrSize);
-	obs_data_set_int(data, "qr_quiet_zone", qrQuietZone);
-	obs_data_set_string(data, "qr_error_correction", qrErrorCorrectionId(qrErrorCorrection));
-	obs_data_set_int(data, "qr_foreground", static_cast<long long>(qrForeground.rgba()));
-	obs_data_set_int(data, "qr_background", static_cast<long long>(qrBackground.rgba()));
-	obs_data_set_double(data, "icon_scale", iconScale);
-	{
-		OBSDataAutoRelease designData = obs_data_create();
-		qrDesign.save(designData);
-		obs_data_set_obj(data, "qr_design", designData);
+	if (!tableColumns.isEmpty()) {
+		OBSDataArrayAutoRelease array = obs_data_array_create();
+		for (const TableColumn &column : tableColumns) {
+			OBSDataAutoRelease item = obs_data_create();
+			obs_data_set_string(item, "header", column.header.toUtf8().constData());
+			obs_data_set_string(item, "align", hAlignId(column.align));
+			obs_data_set_double(item, "weight", column.weight);
+			obs_data_array_push_back(array, item);
+		}
+		obs_data_set_array(data, "table_columns", array);
 	}
-	obs_data_set_string(data, "sticky_entrance", stickyEntranceId(stickyEntrance));
-	obs_data_set_double(data, "sticky_fade_in", stickyFadeIn);
-	obs_data_set_string(data, "sticky_anchor", stickyAnchorId(stickyAnchor));
-	obs_data_set_double(data, "sticky_canvas_position", stickyCanvasPosition);
-	obs_data_set_double(data, "sticky_offset", stickyOffset);
-	obs_data_set_double(data, "sticky_hold", stickyHold);
-	obs_data_set_bool(data, "sticky_hold_forever", stickyHoldForever);
-	obs_data_set_string(data, "sticky_release", stickyReleaseId(stickyRelease));
-	obs_data_set_double(data, "action_line", actionLine);
-	/* Written only when there are any, for the same reason a block's children are. */
 	if (!actions.isEmpty()) {
-		saveArray(
-			data, "actions", actions.size(),
-			[](obs_data_t *item, int index, const void *context) {
-				static_cast<const QVector<EndingActionConfig> *>(context)->at(index).save(item, "");
-			},
-			&actions);
-	}
-	obs_data_set_bool(data, "visible", visible);
-	obs_data_set_bool(data, "use_secondary_style", useSecondaryStyle);
-	obs_data_set_bool(data, "use_bridge_style", useBridgeStyle);
-	obs_data_set_string(data, "style_preset", stylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "secondary_style_preset", secondaryStylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "bridge_style_preset", bridgeStylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "row_subtitle_style_preset", rowSubtitleStylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "row_secondary_subtitle_style_preset",
-			    rowSecondarySubtitleStylePresetName.toUtf8().constData());
-
-	OBSDataAutoRelease logoData = obs_data_create();
-	logo.save(logoData);
-	obs_data_set_obj(data, "logo", logoData);
-
-	OBSDataAutoRelease styleData = obs_data_create();
-	style.save(styleData);
-	obs_data_set_obj(data, "style", styleData);
-
-	OBSDataAutoRelease secondaryData = obs_data_create();
-	secondaryStyle.save(secondaryData);
-	obs_data_set_obj(data, "secondary_style", secondaryData);
-
-	OBSDataAutoRelease bridgeStyleData = obs_data_create();
-	bridgeStyle.save(bridgeStyleData);
-	obs_data_set_obj(data, "bridge_style", bridgeStyleData);
-
-	OBSDataAutoRelease rowSubtitleStyleData = obs_data_create();
-	rowSubtitleStyle.save(rowSubtitleStyleData);
-	obs_data_set_obj(data, "row_subtitle_style", rowSubtitleStyleData);
-
-	OBSDataAutoRelease rowSecondarySubtitleStyleData = obs_data_create();
-	rowSecondarySubtitleStyle.save(rowSecondarySubtitleStyleData);
-	obs_data_set_obj(data, "row_secondary_subtitle_style", rowSecondarySubtitleStyleData);
-
-	saveArray(
-		data, "entries", entries.size(),
-		[](obs_data_t *item, int index, const void *context) {
-			static_cast<const QVector<Entry> *>(context)->at(index).save(item);
-		},
-		&entries);
-
-	/*
-	 * Written only when there are any, for the same reason the children are: a section with no
-	 * panels is every section in every roll written before panels existed, and an empty array
-	 * apiece would grow every one of those scene collections for nothing.
-	 */
-	if (!backgrounds.isEmpty()) {
-		saveArray(
-			data, "backgrounds", backgrounds.size(),
-			[](obs_data_t *item, int index, const void *context) {
-				static_cast<const QVector<SectionBackground> *>(context)->at(index).save(item);
-			},
-			&backgrounds);
+		OBSDataArrayAutoRelease array = obs_data_array_create();
+		for (const EndingActionConfig &action : actions) {
+			OBSDataAutoRelease item = obs_data_create();
+			action.save(item, "");
+			obs_data_array_push_back(array, item);
+		}
+		obs_data_set_array(data, "actions", array);
 	}
 
-	/*
-	 * A container's children are sections, saved by the very same call that saved this one.
-	 *
-	 * Written only when there are any: every other section in every document would otherwise
-	 * carry an empty array it has no use for, in settings that are rewritten on every save and
-	 * read back on every load.
-	 */
-	if (!children.empty()) {
-		saveArray(
-			data, "children", static_cast<int>(children.size()),
-			[](obs_data_t *item, int index, const void *context) {
-				static_cast<const std::vector<Section> *>(context)
-					->at(static_cast<size_t>(index))
-					.save(item);
-			},
-			&children);
+	/* Always written, empty or not: a list with nothing in it is still the section's list. */
+	OBSDataArrayAutoRelease entryArray = obs_data_array_create();
+	for (const Entry &entry : entries) {
+		OBSDataAutoRelease item = obs_data_create();
+		entry.save(item);
+		obs_data_array_push_back(entryArray, item);
 	}
+	obs_data_set_array(data, "entries", entryArray);
+	saveList(data, "backgrounds", backgrounds);
+	saveList(data, "children", children);
 }
 
 void Section::load(obs_data_t *data)
 {
 	type = sectionTypeFromId(obs_data_get_string(data, "type"), SectionType::Title);
-	label = QString::fromUtf8(obs_data_get_string(data, "label"));
-	text = QString::fromUtf8(obs_data_get_string(data, "text"));
-	/* Absent in every document written before the subtitle headings existed, none of which had a
-	 * second line to carry -- and an empty one draws nothing, so there is no fallback to pick. */
-	secondaryText = QString::fromUtf8(obs_data_get_string(data, "secondary_text"));
-	logoSide = logoSideFromId(obs_data_get_string(data, "logo_side"), LogoSide::Left);
-	/* Documents written before this setting existed were laid out against Edge. */
-	logoPlacement = logoPlacementFromId(obs_data_get_string(data, "logo_placement"), LogoPlacement::Edge);
-	logoGap = static_cast<int>(obs_data_get_int(data, "logo_gap"));
-	/* Documents written before the art types existed carried a string bridge and nothing else. */
-	bridgeType = bridgeTypeFromId(obs_data_get_string(data, "bridge_type"), BridgeType::Text);
-	bridge = QString::fromUtf8(obs_data_get_string(data, "bridge"));
-	bridgeSvg = QString::fromUtf8(obs_data_get_string(data, "bridge_svg"));
-	bridgeOffset = obs_data_get_double(data, "bridge_offset");
-	/*
-	 * 0 is a legitimate gap -- art running right up to the words -- so a missing key has to be
-	 * told apart from a stored zero. Absent, it takes the same default a new section gets, so
-	 * a document that predates the art types is not handed a worse one on switching to it.
-	 */
-	bridgeGap = obs_data_has_user_value(data, "bridge_gap") ? obs_data_get_double(data, "bridge_gap") : 8.0;
-	bridgeGap = std::max(0.0, bridgeGap);
-	/*
-	 * Nor is a zero minimum gap absurd -- two columns set hard against each other is a layout,
-	 * if an unusual one -- so this is read the same careful way, and a document written before
-	 * the empty bridge existed gets the default rather than a gap of nothing.
-	 */
-	bridgeMinGap = obs_data_has_user_value(data, "bridge_min_gap") ? obs_data_get_double(data, "bridge_min_gap")
-								       : 24.0;
-	bridgeMinGap = std::max(0.0, bridgeMinGap);
-	/* A thickness of zero would draw nothing at all, which no document ever means. */
-	bridgeThickness = obs_data_get_double(data, "bridge_thickness");
+	loadFields(sectionFields(), *this, data);
 	if (bridgeThickness <= 0.0)
 		bridgeThickness = 4.0;
-	/* Absent in documents that predate custom art, whose built-in tiles are tinted regardless. */
-	bridgeTint = obs_data_has_user_value(data, "bridge_tint") ? obs_data_get_bool(data, "bridge_tint") : true;
-	bridgeFill = bridgeFillFromId(obs_data_get_string(data, "bridge_fill"), BridgeFill::Fixed);
-	bridgeSizing = bridgeSizingFromId(obs_data_get_string(data, "bridge_sizing"), BridgeSizing::Split);
-	bridgeRowAlign = hAlignFromId(obs_data_get_string(data, "bridge_row_align"), HAlign::Center);
-	bridgeSpanEmpty = obs_data_get_bool(data, "bridge_span_empty");
-	/* Off in every document written before a bridged row could carry subtitles, which is also
-	 * what an entry with nothing in either subtitle draws. */
-	rowSubtitles = obs_data_get_bool(data, "row_subtitles");
 
 	/*
-	 * 0.0 is a legitimate split -- everything to the right of the bridge -- so a missing
-	 * key has to be told apart from a stored zero rather than inferred from the value.
-	 */
-	bridgeSplit = obs_data_has_user_value(data, "bridge_split") ? obs_data_get_double(data, "bridge_split") : 0.5;
-	bridgeSplit = std::clamp(bridgeSplit, 0.0, 1.0);
-
-	tableColumns.clear();
-	loadArray(data, "table_columns", [&](obs_data_t *item) {
-		if (tableColumns.size() < kMaxTableColumns)
-			tableColumns.append(TableColumn{QString::fromUtf8(obs_data_get_string(item, "header")),
-							hAlignFromId(obs_data_get_string(item, "align"), HAlign::Left),
-							std::clamp(obs_data_get_double(item, "weight"), 0.05, 100.0)});
-	});
-	tableHeader = !obs_data_has_user_value(data, "table_header") || obs_data_get_bool(data, "table_header");
-	entrySort = entrySortFromId(obs_data_get_string(data, "entry_sort"));
-	entrySortKey = entrySortKeyFromId(obs_data_get_string(data, "entry_sort_key"));
-	dedupeEntries = obs_data_get_bool(data, "dedupe_entries");
-	balanceColumns = obs_data_get_bool(data, "balance_columns");
-	importSource = QString::fromUtf8(obs_data_get_string(data, "import_source"));
-	importMapping = loadStrings(data, "import_mapping");
-	importHeader = obs_data_get_bool(data, "import_header");
-	cellAlign = stickyAnchorFromId(obs_data_get_string(data, "cell_align"), StickyAnchor::Top);
-	condition = sectionConditionFromId(obs_data_get_string(data, "condition"));
-	conditionVariable = QString::fromUtf8(obs_data_get_string(data, "condition_variable"));
-
-	columns = static_cast<int>(obs_data_get_int(data, "columns"));
-	columnGap = static_cast<int>(obs_data_get_int(data, "column_gap"));
-	entryGap = static_cast<int>(obs_data_get_int(data, "entry_gap"));
-	/*
-	 * 0 is a legitimate gap -- a subtitle set tight under its title -- so a missing key has to
-	 * be told apart from a stored zero rather than inferred from the value.
-	 */
-	subtitleGap = obs_data_has_user_value(data, "subtitle_gap")
-			      ? static_cast<int>(obs_data_get_int(data, "subtitle_gap"))
-			      : 4;
-	subtitleFirst = obs_data_get_bool(data, "subtitle_first");
-	fillAcross = obs_data_get_bool(data, "fill_across");
-	paddingTop = static_cast<int>(obs_data_get_int(data, "padding_top"));
-	paddingBottom = static_cast<int>(obs_data_get_int(data, "padding_bottom"));
-	marginX = static_cast<int>(obs_data_get_int(data, "margin_x"));
-	/* Absent from anything written before a section could be nudged, which sat where its box put it. */
-	contentOffsetX = static_cast<int>(obs_data_get_int(data, "content_offset_x"));
-	/*
-	 * A step of zero is a tab that tabs nothing, which no stored list means: absent, it is the
-	 * documented default rather than the number an unset key reads as.
-	 */
-	indentStep = obs_data_has_user_value(data, "indent_step")
-			     ? static_cast<int>(obs_data_get_int(data, "indent_step"))
-			     : 24;
-	/*
-	 * Absent in every document written before the section box existed, all of which were laid
-	 * out across the full canvas width. A stored 0 would collapse the section to nothing, so a
-	 * missing key has to be told apart from one rather than inferred from the value.
-	 */
-	sectionWidth = obs_data_has_user_value(data, "section_width") ? obs_data_get_double(data, "section_width")
-								      : 1.0;
-	sectionWidth = std::clamp(sectionWidth, 0.0, 1.0);
-	sectionAlign = hAlignFromId(obs_data_get_string(data, "section_align"), HAlign::Center);
-	spacerHeight = static_cast<int>(obs_data_get_int(data, "spacer_height"));
-	/*
-	 * Every key below is absent from anything written before its type existed, and each is read
-	 * the careful way -- a stored zero told apart from a missing key -- wherever zero means
-	 * something: paragraphs set tight together, a code drawn with no quiet zone at all.
-	 */
-	paragraphGap = obs_data_has_user_value(data, "paragraph_gap")
-			       ? static_cast<int>(obs_data_get_int(data, "paragraph_gap"))
-			       : 16;
-	paragraphGap = std::clamp(paragraphGap, 0, 4096);
-	justifyText = obs_data_get_bool(data, "justify_text");
-	qrText = QString::fromUtf8(obs_data_get_string(data, "qr_text"));
-	qrSize = obs_data_has_user_value(data, "qr_size") ? static_cast<int>(obs_data_get_int(data, "qr_size")) : 240;
-	/* A code the size of nothing draws nothing, and one past the strip's width is a typo. */
-	qrSize = std::clamp(qrSize, 21, 8192);
-	qrQuietZone = obs_data_has_user_value(data, "qr_quiet_zone")
-			      ? static_cast<int>(obs_data_get_int(data, "qr_quiet_zone"))
-			      : 4;
-	qrQuietZone = std::clamp(qrQuietZone, 0, 16);
-	qrErrorCorrection =
-		qrErrorCorrectionFromId(obs_data_get_string(data, "qr_error_correction"), QrErrorCorrection::Medium);
-	qrForeground = obs_data_has_user_value(data, "qr_foreground")
-			       ? QColor::fromRgba(static_cast<QRgb>(obs_data_get_int(data, "qr_foreground")))
-			       : QColor(0, 0, 0);
-	qrBackground = obs_data_has_user_value(data, "qr_background")
-			       ? QColor::fromRgba(static_cast<QRgb>(obs_data_get_int(data, "qr_background")))
-			       : QColor(255, 255, 255);
-	iconScale = obs_data_has_user_value(data, "icon_scale") ? obs_data_get_double(data, "icon_scale") : 1.4;
-	iconScale = std::clamp(iconScale, 0.1, 10.0);
-	/* Absent from a code written before codes could be styled, which drew plain squares. */
-	qrDesign = QrDesign{};
-	{
-		OBSDataAutoRelease designData = obs_data_get_obj(data, "qr_design");
-		if (designData)
-			qrDesign.load(designData);
-	}
-	stickyEntrance = stickyEntranceFromId(obs_data_get_string(data, "sticky_entrance"), StickyEntrance::WithRoll);
-	/* Zero is a cut rather than no answer, so a stored one has to be told apart from a missing key. */
-	stickyFadeIn = obs_data_has_user_value(data, "sticky_fade_in") ? obs_data_get_double(data, "sticky_fade_in")
-								       : 0.75;
-	stickyFadeIn = std::max(0.0, stickyFadeIn);
-	stickyAnchor = stickyAnchorFromId(obs_data_get_string(data, "sticky_anchor"), StickyAnchor::Center);
-	/*
-	 * 0.0 is the top of the canvas and a perfectly ordinary place to pin something, so a missing
-	 * key has to be told apart from a stored zero here as everywhere else.
-	 */
-	stickyCanvasPosition = obs_data_has_user_value(data, "sticky_canvas_position")
-				       ? obs_data_get_double(data, "sticky_canvas_position")
-				       : 0.5;
-	stickyCanvasPosition = std::clamp(stickyCanvasPosition, 0.0, 1.0);
-	stickyOffset = obs_data_get_double(data, "sticky_offset");
-	stickyHold = obs_data_has_user_value(data, "sticky_hold") ? obs_data_get_double(data, "sticky_hold") : 5.0;
-	stickyHold = std::max(0.0, stickyHold);
-	stickyHoldForever = obs_data_get_bool(data, "sticky_hold_forever");
-	stickyRelease = stickyReleaseFromId(obs_data_get_string(data, "sticky_release"), StickyRelease::EndAtHold);
-	actionLine = obs_data_has_user_value(data, "action_line") ? obs_data_get_double(data, "action_line") : 1.0;
-	actionLine = std::clamp(actionLine, 0.0, 1.0);
-	actions.clear();
-	{
-		OBSDataArrayAutoRelease actionArray = obs_data_get_array(data, "actions");
-		const size_t count = actionArray ? obs_data_array_count(actionArray) : 0;
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(actionArray, i);
-			EndingActionConfig action;
-			action.load(item, "");
-			actions.append(action);
-		}
-	}
-	visible = obs_data_get_bool(data, "visible");
-	useSecondaryStyle = obs_data_get_bool(data, "use_secondary_style");
-	/* Absent in every document written before the bridge had ink of its own, all of which took the row's. */
-	useBridgeStyle = obs_data_get_bool(data, "use_bridge_style");
-	stylePresetName = QString::fromUtf8(obs_data_get_string(data, "style_preset"));
-	secondaryStylePresetName = QString::fromUtf8(obs_data_get_string(data, "secondary_style_preset"));
-	bridgeStylePresetName = QString::fromUtf8(obs_data_get_string(data, "bridge_style_preset"));
-	rowSubtitleStylePresetName = QString::fromUtf8(obs_data_get_string(data, "row_subtitle_style_preset"));
-	rowSecondarySubtitleStylePresetName =
-		QString::fromUtf8(obs_data_get_string(data, "row_secondary_subtitle_style_preset"));
-
-	if (columns < 1)
-		columns = 1;
-	if (spacerHeight < 0)
-		spacerHeight = 0;
-	if (entryGap < 0)
-		entryGap = 0;
-	if (subtitleGap < 0)
-		subtitleGap = 0;
-
-	OBSDataAutoRelease logoData = obs_data_get_obj(data, "logo");
-	if (logoData)
-		logo.load(logoData);
-
-	OBSDataAutoRelease styleData = obs_data_get_obj(data, "style");
-	if (styleData)
-		style.load(styleData);
-
-	OBSDataAutoRelease secondaryData = obs_data_get_obj(data, "secondary_style");
-	if (secondaryData)
-		secondaryStyle.load(secondaryData);
-	else
-		secondaryStyle = style;
-
-	/*
-	 * Seeded from the row's own style when absent, so switching the override on starts from the
-	 * leader as it is drawn now and the first edit is the one the user meant to make. Only the
-	 * ink of it is ever read (see Document::effectiveBridgeStyle); the font it carries along is
-	 * what keeps a preset saved from this editor a whole style rather than a half of one.
-	 */
-	OBSDataAutoRelease bridgeStyleData = obs_data_get_obj(data, "bridge_style");
-	if (bridgeStyleData)
-		bridgeStyle.load(bridgeStyleData);
-	else
-		bridgeStyle = style;
-
-	/*
-	 * A subtitle style absent from the document is seeded the way a new section's is: the line
-	 * it sits under, a size down. Falling back to the line's own style outright would draw a
-	 * subtitle indistinguishable from the text above it, which is the one thing a subtitle must
-	 * not be -- and a document that predates these has no opinion to preserve, since it carried
-	 * no subtitles for them to be wrong about.
+	 * A style that was never saved is seeded from the one it would have been drawn in before it
+	 * existed: the second style and the bridge's from the first, and a row's subtitles from the
+	 * line they sit under, smaller and lighter.
 	 */
 	const auto seedSubtitleStyle = [](const TextStyle &from) {
 		TextStyle seeded = from;
@@ -1870,37 +1653,11 @@ void Section::load(obs_data_t *data)
 		seeded.bold = false;
 		return seeded;
 	};
-
-	OBSDataAutoRelease rowSubtitleStyleData = obs_data_get_obj(data, "row_subtitle_style");
-	if (rowSubtitleStyleData)
-		rowSubtitleStyle.load(rowSubtitleStyleData);
-	else
-		rowSubtitleStyle = seedSubtitleStyle(style);
-
-	OBSDataAutoRelease rowSecondarySubtitleStyleData = obs_data_get_obj(data, "row_secondary_subtitle_style");
-	if (rowSecondarySubtitleStyleData)
-		rowSecondarySubtitleStyle.load(rowSecondarySubtitleStyleData);
-	else
-		rowSecondarySubtitleStyle = seedSubtitleStyle(useSecondaryStyle ? secondaryStyle : style);
-
-	entries.clear();
-	OBSDataArrayAutoRelease array = obs_data_get_array(data, "entries");
-	if (array) {
-		const size_t count = obs_data_array_count(array);
-		entries.reserve(static_cast<int>(count));
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(array, i);
-			Entry entry;
-			entry.load(item);
-			entries.append(entry);
-		}
-	}
-
-	/*
-	 * A divider in the shape it is written in now, or -- for every document from before lanes --
-	 * the divider its fixed slots describe, built once here so nothing past the loader ever sees
-	 * the old shape.
-	 */
+	secondaryStyle = loadStyle(data, "secondary_style", style);
+	bridgeStyle = loadStyle(data, "bridge_style", style);
+	rowSubtitleStyle = loadStyle(data, "row_subtitle_style", seedSubtitleStyle(style));
+	rowSecondarySubtitleStyle = loadStyle(data, "row_secondary_subtitle_style",
+					      seedSubtitleStyle(useSecondaryStyle ? secondaryStyle : style));
 	{
 		OBSDataAutoRelease dividerData = obs_data_get_obj(data, "divider");
 		if (dividerData)
@@ -1909,30 +1666,29 @@ void Section::load(obs_data_t *data)
 			divider = Divider::fromLegacy(data);
 	}
 
+	importMapping = loadStrings(data, "import_mapping");
+	tableColumns.clear();
+	loadArray(data, "table_columns", [&](obs_data_t *item) {
+		if (tableColumns.size() < kMaxTableColumns)
+			tableColumns.append(TableColumn{QString::fromUtf8(obs_data_get_string(item, "header")),
+							hAlignFromId(obs_data_get_string(item, "align"), HAlign::Left),
+							std::clamp(obs_data_get_double(item, "weight"), 0.05, 100.0)});
+	});
+	actions.clear();
+	loadArray(data, "actions", [&](obs_data_t *item) { actions.emplace_back().load(item, ""); });
+	entries.clear();
+	loadArray(data, "entries", [&](obs_data_t *item) { entries.emplace_back().load(item); });
+
 	backgrounds.clear();
-	OBSDataArrayAutoRelease backgroundArray = obs_data_get_array(data, "backgrounds");
-	if (backgroundArray) {
-		const size_t count = obs_data_array_count(backgroundArray);
-		backgrounds.reserve(static_cast<int>(count));
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(backgroundArray, i);
-
-			SectionBackground entry;
-			entry.load(item);
-
-			/*
-			 * One panel per slot. A hand-written document carrying two for the same slot would
-			 * otherwise leave which of them is drawn to the order of a lookup, so the first is
-			 * kept and the rest dropped rather than the question being left open.
-			 */
-			if (hasBackground(entry.slot))
-				continue;
-
+	loadArray(data, "backgrounds", [&](obs_data_t *item) {
+		SectionBackground entry;
+		entry.load(item);
+		/* One panel a slot: the first one in the file wins. */
+		if (!hasBackground(entry.slot))
 			backgrounds.append(entry);
-		}
-	}
+	});
 
-	/* Children nest, but only so far: a hand-written document is not a reason to recurse without end. */
+	/* No deeper than the cap, however deep a hand-written file goes; see kMaxSectionDepth. */
 	children.clear();
 	if (loadDepth < kMaxSectionDepth) {
 		++loadDepth;

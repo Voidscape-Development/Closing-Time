@@ -35,6 +35,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "model/EndingAction.hpp"
 #include "model/FontBundle.hpp"
 #include "model/Gradient.hpp"
+#include "model/Schema.hpp"
 
 namespace closingtime {
 
@@ -1589,6 +1590,9 @@ struct Section {
 	 */
 	bool operator==(const Section &other) const = default;
 };
+
+/* Every plain setting a section has: what saving, loading and the editor's rows are driven by. */
+const QVector<Field<Section>> &sectionFields();
 
 struct Document {
 	QVector<Section> sections;

@@ -68,6 +68,7 @@ set(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/FontBundle.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/Gradient.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/Gradient.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/model/Schema.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/StyleLibrary.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/StyleLibrary.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/AnimatedLogo.cpp"
