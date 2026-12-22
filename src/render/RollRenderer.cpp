@@ -971,6 +971,27 @@ quint64 styleKey(const TextStyle &style)
 	return key;
 }
 
+/* The same for a panel, which a striped list paints once a row. */
+quint64 panelKey(const BackgroundPanel &panel, const QSizeF &size)
+{
+	thread_local std::vector<std::pair<BackgroundPanel, quint64>> known;
+	quint64 key = 0;
+	for (const auto &[seen, was] : known) {
+		if (seen == panel)
+			key = was;
+	}
+	if (!key) {
+		OBSDataAutoRelease data = obs_data_create();
+		panel.save(data);
+		key = hashBytes(QByteArray(obs_data_get_json(data)));
+		if (known.size() >= 64)
+			known.clear();
+		known.emplace_back(panel, key);
+	}
+	return mix(key ^ hashBytes(QByteArray::number(size.width(), 'g', 17) + 'x' +
+				   QByteArray::number(size.height(), 'g', 17)));
+}
+
 /* The key of a leaf that sets `text` in `style` across `width`; `kind` tells apart the ways of setting it. */
 quint64 textKey(const QString &text, const TextStyle &style, qreal width, int kind)
 {
@@ -1043,11 +1064,13 @@ public:
 	{
 		if (!wants(slot))
 			return;
-		out->draw(box,
-			  [document = document, section = section, slot, box](QPainter *painter, const Tools &with) {
-				  paintBackgroundPanel(painter, document->effectiveBackground(*section, slot), box,
-						       with.logos.stills);
-			  });
+		out->draw(
+			box,
+			[document = document, section = section, slot, box](QPainter *painter, const Tools &with) {
+				paintBackgroundPanel(painter, document->effectiveBackground(*section, slot), box,
+						     with.logos.stills);
+			},
+			panelKey(document->effectiveBackground(*section, slot), box.size()));
 	}
 
 	/* Which slot the entry at `index` in this section's list is paneled from. */
@@ -1418,11 +1441,20 @@ int paintBridge(LayoutNode *out, const PreparedBridge &bridge, const Section &se
 	if (out && height > 0) {
 		/* Prepared again from the painter's own cache, which is what notes the file it was read from. */
 		const qreal reach = std::abs(section.bridgeOffset);
-		out->draw(QRectF(x, top - reach, width, height + reach * 2),
-			  [=, &section](QPainter *painter, const Tools &with) {
-				  paintBridge(painter, prepareBridge(section, style, with.bridges, width), section,
-					      style, with.bridges, x, top, width);
-			  });
+		/* Everything a leader is drawn from: the section's bridge settings, read off its schema. */
+		QByteArray bytes;
+		for (const Field<Section> &field : sectionFields()) {
+			if (field.get && std::strncmp(field.key, "bridge", 6) == 0)
+				bytes.append(field.get(section).toString().toUtf8()).append('|');
+		}
+		bytes.append(QByteArray::number(width, 'g', 17));
+		out->draw(
+			QRectF(x, top - reach, width, height + reach * 2),
+			[=, &section](QPainter *painter, const Tools &with) {
+				paintBridge(painter, prepareBridge(section, style, with.bridges, width), section, style,
+					    with.bridges, x, top, width);
+			},
+			mix(hashBytes(bytes) ^ styleKey(style)));
 	}
 	return height;
 }

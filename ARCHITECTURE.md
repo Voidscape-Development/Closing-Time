@@ -65,7 +65,7 @@ src/
   render/
     RenderThread.{hpp,cpp} the shared rasterization thread, with a live lane ahead of the rest
     AnimatedLogo.{hpp,cpp} decoding animated artwork with Qt, and frame timing
-    RollRenderer.{hpp,cpp} LogoCache, layout into layers, content keys, per-chunk rasterization
+    RollRenderer.{hpp,cpp} LogoCache, layout into layers and pieces, content keys, per-piece rasterization
     RollTimeline.{hpp,cpp} where everything is as a pure function of roll time
     RollCompositor.{hpp,cpp} what is drawn where for one view, as a draw list; RasterCache
     ChunkPipeline.{hpp,cpp} a consumer's wanted chunks, drawn most urgent first
@@ -958,27 +958,49 @@ replaced caught all of that in whatever lay underneath; a picture of its own has
 itself, and too little room is a clipped glyph. Pictures stop at the ends of the strip, which is as far
 as the roll goes.
 
-**Chunks.** A picture is drawn in chunks of at most 1024 rows, and the chunk is the unit everything
-else works in: what is rasterized, cached, uploaded and evicted. A list of four hundred names is one
-section and far too tall to be one texture or one upload. At a fractional scale every chunk boundary is
-rounded down, so the chunks of a picture meet exactly whatever the scale.
+**Pieces.** A layer is not rasterized as one picture. `layout()` walks its tree and makes a
+`RollPiece` for every leaf that paints -- a line of text, a logo, a panel, a leader -- and the piece is
+the unit everything else works in: what is rasterized, cached, uploaded and evicted. (The code still
+calls its index a chunk: `chunkKey`, `ChunkPipeline`.) A leaf taller than 1024 rows, such as a panel
+behind a whole list, is cut into bands of that height. `rasterize` paints the one leaf into the
+piece's rows and nothing else.
 
-**A chunk is cut down to its ink.** A chunk is the canvas wide and a credit roll is mostly empty canvas
--- a centered name is a few hundred pixels of ink in a row nineteen hundred wide -- and everything a
-chunk costs after it is drawn is paid for its width. So `rasterize` crops each chunk to the box of its
-non-transparent pixels, keeping one transparent pixel round it so bilinear sampling fades out at the
-edge rather than repeating the last row of ink, and records where it sits in `QImage::offset()`. Every
-consumer fits its draws to that (`fitToPicture`). On a typical roll it is an order of magnitude less
-memory and upload, for about a millisecond per chunk on the render thread.
+**A piece is keyed by what it draws, not where it sits.** A text leaf's key is its text, style, width
+and kind; a logo's is its file, size and ink; a panel's is its settings and size; a leader's is the
+section's bridge settings and width. The key also takes the fraction of a pixel the leaf starts on
+and what is clipped of it, since those change its pixels, and nothing else of its position. So
+editing one name in a list of four hundred redraws that name -- every line below it moved, and kept
+its picture -- and a line that reads the same as another shares its picture and its texture. A leaf
+with no key of its own falls back to its section's key and its place in the tree, which is always
+right and merely redraws with the section.
+
+**A piece is cut down to its ink.** `rasterize` crops each piece to the box of its non-transparent
+pixels, keeping one transparent pixel round it so bilinear sampling fades out at the edge rather than
+repeating the last row of ink, and records where it sits in `QImage::offset()`. Every consumer fits
+its draws to that (`fitToPicture`).
+
+**Groups.** Pieces lie over one another -- type over a panel -- so they are drawn in tree order, and
+anything applied to more than one of them has to be applied to the result. Each `DrawItem` carries a
+`group` (the roll, a card, a page) and `drawRuns` splits a draw list into runs of one group shown
+alike. A run at full strength with no edge fade is drawn straight on. Any other is put together
+first and then shown: `paintDrawList` uses a buffer over the rows the run covers; `video_render`
+draws the run into a canvas-size float render target in linear light and shows that with the
+shader's `Composite` technique, which applies opacity and the edge fade. Without this a card half
+way through its fade would show its panel through its type.
+
+What this is not: pieces are a texture each, not packed into atlas pages, so a frame is one draw
+call per visible piece (a few dozen) rather than one per page. And Qt blends antialiased type onto an
+opaque surface with gamma correction but onto a transparent one without, so the edges of type over
+an opaque panel are a shade thinner in the QPainter preview than when both were one picture; the GPU
+blends the two in linear light.
 
 **Laid out once, into a tree.** `layoutSection` measures and places a section and appends a
 `LayoutNode` for it: a rectangle, the section it stands for, children, and at the leaves a `paint`
 closure that draws one thing -- a line of text, a logo, a panel, a leader -- at the place layout gave
 it. Nothing is laid out twice: an earlier cut ran the same function once with no painter to measure
-and again with one to draw, for every chunk of every picture. Now rasterizing a chunk is a walk of
-the tree (`paintNode`) that skips every node whose rectangle, grown by what the section can paint
-outside it, cannot reach the chunk -- so a four-hundred-name list paints only the rows a chunk shows
-without the list knowing anything about chunks. A panel that sits behind something whose size is
+and again with one to draw, for every chunk of every picture. Rasterizing is then nothing but calling one
+leaf's closure (see Pieces above), so a four-hundred-name list never paints a row nobody asked for.
+A panel that sits behind something whose size is
 only known once it is laid out is added after it and moved before it in the child list (`slipUnder`),
 rather than measured first.
 
@@ -1044,10 +1066,10 @@ card about to come up -- and, for a loop nearing the end of a pass, the opening 
 nobody is looking at asks only for what is on its canvas now.
 
 **Residency.** Textures are kept by chunk key rather than by layout, so a rebuilt roll finds every
-section it did not change already on the GPU. A chunk drawn in this frame goes up whatever the budget
-says; anything ahead of need waits for a video frame whose one upload has not been spent -- per video
-frame, not per `video_render`, since a source in Studio Mode, on a projector and in the multiview is
-rendered several times a frame. A texture nobody has wanted for two seconds is released.
+section it did not change already on the GPU. A piece drawn in this frame goes up whatever the budget
+says; anything ahead of need goes up until the video frame has spent half a megabyte on it -- many
+lines, or one band of a panel -- per video frame, not per `video_render`, since a source in Studio
+Mode, on a projector and in the multiview is rendered several times a frame. A texture nobody has wanted for two seconds is released.
 
 Only a source something is showing is rendered, and every source is ticked -- a credit roll spends
 nearly all of a broadcast in a scene nobody is in. So finished pictures are collected in `video_tick`
