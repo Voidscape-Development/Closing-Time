@@ -100,6 +100,9 @@ CT_SUITE(section_types, "The type table, its ids and its predicates")
 		{SectionType::StickyBlock, "sticky_block"},
 		{SectionType::Action, "action"},
 		{SectionType::PageBreak, "page_break"},
+		{SectionType::Group, "group"},
+		{SectionType::Row, "row"},
+		{SectionType::Table, "table"},
 	};
 
 	checkEq(types.size(), contractual.size(), "every type is listed here, so a new one has to be added");
@@ -120,48 +123,46 @@ CT_SUITE(section_type_switches, "Taking a type apart into switches, and putting 
 	for (SectionType type : allSectionTypes()) {
 		const Context context(QString::fromUtf8(sectionTypeId(type)));
 
-		const SectionTypeSwitches switches = decomposeSectionType(type);
-		check(composeSectionType(switches) == type, "a type survives being taken apart and rebuilt");
+		const SectionShape shape = shapeOf(type);
+		check(typeOf(shape) == type, "a type is the name of its own shape");
 
-		/* A heading is either a logo or words with one beside them, never both at once. */
-		check(!(switches.logoOnly && switches.logo), "logo-only and with-a-logo are never both set");
-		check(!(switches.logoOnly && switches.subtitle), "nor logo-only and a subtitle");
+		/* What a type uses is read off its shape, so the two can never disagree. */
+		check(sectionUsesEntries(type) == shape.usesEntries() && sectionUsesText(type) == shape.usesText(),
+		      "asking the type and asking the shape give one answer");
 
 		/* The base is one of the types the picker offers, and is its own base. */
-		check(decomposeSectionType(switches.base).base == switches.base, "a base type is its own base");
+		check(baseTypeOf(shapeOf(baseTypeOf(shape))) == baseTypeOf(shape), "a base type is its own base");
 	}
 
 	/* The switches really do reach every shape, rather than the round trip merely being consistent. */
-	SectionTypeSwitches heading;
-	heading.base = SectionType::Header;
+	SectionShape heading = shapeOf(SectionType::Header);
 	heading.subtitle = true;
-	heading.logo = true;
-	check(composeSectionType(heading) == SectionType::HeaderWithSubtitleAndLogo,
+	heading.logo = SectionLogo::Beside;
+	check(typeOf(heading) == SectionType::HeaderWithSubtitleAndLogo,
 	      "a header, a subtitle and a logo compose the type that draws all three");
 
-	heading.logoOnly = true;
-	check(composeSectionType(heading) == SectionType::LogoHeader, "and logo-only wins over both");
+	heading.logo = SectionLogo::Only;
+	check(typeOf(heading) == SectionType::LogoHeader, "and logo-only wins over both");
+	check(!heading.usesSubtitles() && !heading.usesText(), "with no words left to set");
 
-	SectionTypeSwitches list;
-	list.base = SectionType::TextList;
+	SectionShape list = shapeOf(SectionType::TextList);
 	list.content = SectionListContent::Pairs;
 	list.multiColumn = true;
-	check(composeSectionType(list) == SectionType::MultiTitleSubtitleList,
+	check(typeOf(list) == SectionType::MultiTitleSubtitleList,
 	      "a list of pairs over several columns is the multi-column pair list");
 
 	list.multiColumn = false;
-	check(composeSectionType(list) == SectionType::TitleSubtitleList, "and one column is the plain one");
+	check(typeOf(list) == SectionType::TitleSubtitleList, "and one column is the plain one");
 
-	/* A type with no switches at all is handed straight back. */
+	/* A kind with no switches ignores them, and a switch that means nothing is not a difference. */
 	for (SectionType type :
 	     {SectionType::Bridged, SectionType::SectionDivider, SectionType::Spacer, SectionType::StickyBlock}) {
-		SectionTypeSwitches bare;
-		bare.base = type;
-		/* Set deliberately: a type that reads a switch it has no use for would fail here. */
+		SectionShape bare = shapeOf(type);
 		bare.subtitle = true;
-		bare.logo = true;
+		bare.logo = SectionLogo::Beside;
 		bare.multiColumn = true;
-		check(composeSectionType(bare) == type, "a type with no switches ignores them");
+		check(typeOf(bare) == type, "a type with no switches ignores them");
+		check(bare == shapeOf(type), "and is the same shape with or without them");
 	}
 }
 
@@ -171,7 +172,7 @@ CT_SUITE(section_defaults, "What a freshly added section of each type carries")
 		const Context context(QString::fromUtf8(sectionTypeId(type)));
 		const Section section = Section::makeDefault(type);
 
-		check(section.type == type, "the default is of the type it was asked for");
+		check(section.type() == type, "the default is of the type it was asked for");
 		check(section.visible, "a new section is included in the roll");
 		check(section.style.pixelSize > 0, "the text has a size to be drawn at");
 		check(section.paddingTop >= 0 && section.paddingBottom >= 0, "padding is not negative");

@@ -39,6 +39,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <graphics/graphics.h>
 
 #include <QApplication>
+#include <QDir>
+#include <QFile>
 #include <QImage>
 #include <QThread>
 
@@ -193,6 +195,8 @@ struct State {
 	std::string phase;
 	double time = 0, duration = 0;
 	bool finished = false, paused = false;
+	/* Draw calls the last rendered frame took. */
+	int draws = 0;
 };
 
 static State stateOf(obs_source_t *source)
@@ -206,6 +210,7 @@ static State stateOf(obs_source_t *source)
 	s.duration = calldata_float(&call, "duration");
 	s.finished = calldata_bool(&call, "finished");
 	s.paused = calldata_bool(&call, "paused");
+	s.draws = static_cast<int>(calldata_int(&call, "draws"));
 	calldata_free(&call);
 	return s;
 }
@@ -304,7 +309,8 @@ int main(int argc, char **argv)
 		QMouseEvent press(QEvent::MouseButtonPress, QPointF(at), preview.mapToGlobal(QPointF(at)),
 				  Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
 		QCoreApplication::sendEvent(&preview, &press);
-		check(clicked.count() == 1 && clicked.at(0).at(0).toInt() == 3, "a click selects the section under it");
+		check(clicked.count() == 1 && clicked.at(0).at(0).value<QVector<int>>() == QVector<int>{3},
+		      "a click selects the section under it");
 
 		/* An edit keeps every unchanged section's picture: the pane is never blank while it redraws. */
 		document.sections[1].text = QStringLiteral("Preview line one, edited");
@@ -722,7 +728,7 @@ int main(int argc, char **argv)
 			renderSource(fast, W, H);
 		}
 		callProc(fast, "start");
-		int blank = 0, frames = 0;
+		int blank = 0, frames = 0, mostDraws = 0;
 		const auto started = std::chrono::steady_clock::now();
 		while (std::chrono::steady_clock::now() - started < std::chrono::seconds(6)) {
 			sleepMs(16);
@@ -734,11 +740,16 @@ int main(int argc, char **argv)
 				++blank;
 				std::printf("     blank at roll time %.3f\n", state.time);
 			}
+			mostDraws = std::max(mostDraws, stateOf(fast).draws);
 		}
 		const State done = stateOf(fast);
 		std::printf("     %d frames checked mid-roll, %d blank; roll time %.2f of %.2f s\n", frames, blank,
 			    done.time, done.duration);
 		check(frames > 20 && blank == 0, "a 300-section roll at 3000 px/s never shows an empty frame");
+		/* A dozen lines are on screen at once, and more than one page only where one fills up. */
+		std::printf("     a frame took at most %d draw calls\n", mostDraws);
+		check(mostDraws >= 1 && mostDraws <= 3,
+		      "the lines on screen are drawn a page at a time, not a line at a time");
 
 		/* Parked and jumped about: how many frames before a far-off position has its pictures. */
 		int worst = 0;
@@ -777,6 +788,11 @@ int main(int argc, char **argv)
 		Section card = Section::makeDefault(SectionType::Title);
 		card.text = QStringLiteral("SEE YOU NEXT TIME");
 		card.style.pixelSize = 96;
+		/* White type on a red panel: pieces of their own, which have to fade as one card. */
+		BackgroundPanel red;
+		red.fill = BackgroundFill::Color;
+		red.color = QColor(255, 0, 0);
+		card.backgroundEntry(BackgroundSlot::Section).panel = red;
 		block.children.push_back(card);
 		block.stickyEntrance = StickyEntrance::AfterRoll;
 		block.stickyFadeIn = 2.0;
@@ -793,7 +809,7 @@ int main(int argc, char **argv)
 
 		/* The strip clears the frame after (720 + strip) / 2000 s; sample the card through its fade. */
 		/* The title goes by, the frame goes dark, and then the card comes up: its first light is after the dark. */
-		int brightestEarly = -1, brightestLate = -1;
+		int brightestEarly = -1, brightestLate = -1, tintEarly = -1;
 		bool sawTitle = false, sawDark = false;
 		const auto started = std::chrono::steady_clock::now();
 		while (std::chrono::steady_clock::now() - started < std::chrono::seconds(5)) {
@@ -801,22 +817,84 @@ int main(int argc, char **argv)
 			const State state = stateOf(fading);
 			QImage f = renderSource(fading, W, H);
 			int brightest = 0;
-			for (int y = 0; y < H; ++y)
-				for (int x = 0; x < W; ++x)
+			QRgb whitest = 0;
+			for (int y = 0; y < H; ++y) {
+				for (int x = 0; x < W; ++x) {
 					brightest = std::max(brightest, qRed(f.pixel(x, y)));
+					if (qGreen(f.pixel(x, y)) > qGreen(whitest))
+						whitest = f.pixel(x, y);
+				}
+			}
 			if (brightest > 200)
 				sawTitle = true;
 			else if (sawTitle && brightest < 5)
 				sawDark = true;
-			else if (sawDark && brightestEarly < 0 && brightest > 5)
+			else if (sawDark && brightestEarly < 0 && brightest > 5) {
 				brightestEarly = brightest;
+				tintEarly = qGreen(whitest) > 0 ? qRed(whitest) - qGreen(whitest) : -1;
+			}
 			if (state.time > 4.0)
 				brightestLate = brightest;
 		}
 		std::printf("     first light on the card %d, at the end %d\n", brightestEarly, brightestLate);
 		check(brightestEarly > 0 && brightestEarly < 200, "the card comes up dim, part-way through its fade");
 		check(brightestLate >= 250, "and reaches full strength once it is up");
+		std::printf("     the type is %d redder than it is green while the card is dim\n", tintEarly);
+		check(tintEarly >= 0 && tintEarly <= 6,
+		      "its type fades as white, with none of the panel showing through it");
 		check(std::isinf(stateOf(fading).duration), "a card that holds forever leaves the roll with no end");
+	}
+
+	std::printf("\n-- a list bound to a file\n");
+	{
+		/* The file changes after the roll is made; starting the roll is what reads it again. */
+		const QString path = QDir::temp().filePath(QStringLiteral("closing-time-live-list.csv"));
+		const auto write = [&](const char *rows) {
+			QFile file(path);
+			file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+			file.write(rows);
+		};
+		write("Ada\nGrace\n");
+
+		Document bound;
+		bound.width = W;
+		bound.height = H;
+		bound.startOnShow = false;
+		Section list = Section::makeDefault(SectionType::TextList);
+		list.entries = {Entry{QStringLiteral("Stale")}};
+		list.binding.source = path;
+		list.binding.live = true;
+		bound.sections.append(list);
+		OBSDataAutoRelease boundSettings = obs_data_create();
+		bound.save(boundSettings);
+		OBSSourceAutoRelease roll = obs_source_create_private("closing_time_credits", "bound", boundSettings);
+
+		const auto names = [&] {
+			OBSDataAutoRelease now = obs_source_get_settings(roll);
+			Document read;
+			read.load(now);
+			QStringList out;
+			for (const Entry &entry : read.sections.at(0).entries)
+				out.append(entry.text);
+			return out.join(QLatin1Char('|'));
+		};
+		sleepMs(100);
+		check(names() == QStringLiteral("Stale"), "a bound list draws the rows it holds until it is read");
+
+		callProc(roll, "start");
+		for (int i = 0; i < 100 && names() == QStringLiteral("Stale"); ++i)
+			sleepMs(20);
+		check(names() == QStringLiteral("Ada|Grace"),
+		      "starting the roll reads its source and takes the new rows");
+
+		QFile::remove(path);
+		callProc(roll, "restart");
+		sleepMs(300);
+		check(names() == QStringLiteral("Ada|Grace"), "and a source that has gone away leaves the rows alone");
+		const auto missed = std::erase_if(warnings, [](const std::string &w) {
+			return w.find("could not read the list") != std::string::npos;
+		});
+		check(missed == 1, "saying so once in the log");
 	}
 
 	std::printf("\n-- warnings\n");

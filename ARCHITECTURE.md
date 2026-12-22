@@ -52,6 +52,7 @@ src/
   plugin-main.cpp          module entry; registers the source and the global signal
   model/
     CreditsModel.{hpp,cpp} TextStyle, StylePreset, LogoRef, Entry, Section, Document + obs_data (de)serialization
+    Schema.hpp             Field<T>: a struct's plain fields described once, for saving, loading and the editor
     Background.{hpp,cpp}   BackgroundPanel, the slots a section holds them in, and BackgroundPreset
     Gradient.{hpp,cpp}     GradientSpec and its stops, shared by a text fill and a panel alike
     BridgeArt.{hpp,cpp}    the table of bridge types and the SVG tile each one is drawn from
@@ -64,7 +65,7 @@ src/
   render/
     RenderThread.{hpp,cpp} the shared rasterization thread, with a live lane ahead of the rest
     AnimatedLogo.{hpp,cpp} decoding animated artwork with Qt, and frame timing
-    RollRenderer.{hpp,cpp} LogoCache, layout into layers, content keys, per-chunk rasterization
+    RollRenderer.{hpp,cpp} LogoCache, layout into layers and pieces, content keys, per-piece rasterization
     RollTimeline.{hpp,cpp} where everything is as a pure function of roll time
     RollCompositor.{hpp,cpp} what is drawn where for one view, as a draw list; RasterCache
     ChunkPipeline.{hpp,cpp} a consumer's wanted chunks, drawn most urgent first
@@ -74,6 +75,7 @@ src/
     BridgeArtRenderer.{hpp,cpp} bridge tiling, on top of SvgArt
     DividerArtRenderer.{hpp,cpp} divider part sizing and arm tiling, on top of SvgArt
     ImageEffects.{hpp,cpp} box blur and tinting, shared by both shadow paths
+    Icons.{hpp,cpp}        the built-in icon pack (src/icons, compiled in as a Qt resource)
     FontResolution.{hpp,cpp} registering a document's fonts, standing in for the rest, reporting what is left
   source/
     CreditsSource.{hpp,cpp} obs_source_info: playback, picture residency, draw, hotkeys, properties
@@ -85,6 +87,7 @@ src/
     DesignerWidgets.{hpp,cpp} the designer's small parts: type badges, switch, chips, segmented control,
                              undo toast, spacing diagram, timeline scrubber, remembered fold state
     AddSectionGallery.{hpp,cpp} the add-section picker: every type as a sketch of itself
+    SectionTreeModel.{hpp,cpp} the document's sections as a tree model: paths, moves and drops
     SectionEditor.{hpp,cpp}  per-section editor + StyleEditor
     BackgroundControls.{hpp,cpp} BackgroundEditor: one panel's fill, shape, edge and preset
     StyleControls.{hpp,cpp}  color button, gradient stop editor and its swatch
@@ -96,6 +99,7 @@ src/
     FontPickerDialog.{hpp,cpp} picking a family and one of its faces, with no size in it
   util/
     CsvParser.{hpp,cpp}     RFC 4180 parser and delimiter guessing
+    ListSource.{hpp,cpp}    reads a bound list's rows from a file or a link (Qt Network; plugin only)
     FontFiles.{hpp,cpp}     which file on this machine a font family came out of
 ```
 
@@ -110,43 +114,27 @@ A `Document` is a canvas (`width`, `height`, `background`), playback settings
 `scrollPosition`), an `EndingActionConfig`, a list of `StylePreset`s, and an ordered list of
 `Section`s.
 
-`Section` is a single struct covering all twenty types rather than a class hierarchy. The
-fields a given type actually uses are described by five predicates —
-`sectionUsesText/Logos/Entries/Columns/Subtitles` — which drive both the layout switch and the
-editor's field visibility, plus `sectionUsesSecondaryText`, derived from two of them rather than
-tabulated because "it carries two texts" is true of a bridged row, a title/subtitle pair and a
-heading with a line under it alike, however differently the three are laid out. One struct keeps serialization trivial and
-makes changing a section's type in the designer a non-destructive operation: nothing is thrown
-away, the unused fields simply stop being read.
+`Section` is a single struct rather than a class hierarchy, and what it is is its **shape**
+(`SectionShape`): a `kind` -- heading, list, bridged rows, paragraph, table, QR code, divider,
+spacer, sticky block, group, row, action, page break -- and the few switches a kind has: a heading
+is a title or a header, with or without a subtitle, with a logo beside it or a logo alone; a list
+holds one of six things (`SectionListContent`) over one column or several. What a section uses
+(`usesText/Logos/Entries/Columns/Subtitles/SecondaryText`) is computed from the shape instead of
+tabulated per type, and those answers drive the renderer, the editor's rows and the import dialog.
 
-### The section box
+`SectionType` is the *name* of a shape: the gallery's presets, the id a section is saved under and
+the default styling it starts with. `shapeOf` and `typeOf` go between the two, a switch that means
+nothing for a kind is ignored (`SectionShape::operator==` compares what the shape draws), and a
+test holds every type to `typeOf(shapeOf(t)) == t`. One struct keeps serialization trivial and
+makes changing a section's shape in the designer non-destructive: nothing is thrown away, the
+unused fields simply stop being read.
 
-Every section is laid out inside a box rather than across the canvas: `sectionWidth` is the
-share of the canvas width it occupies, `sectionAlign` where that share sits, and `marginX` an
-inset taken off each of the box's own edges. At the defaults — the full width, centered — the box
-*is* the canvas and the result is the plain inset from both edges that a margin has always given.
-
-The box exists because a margin alone can only ever center things: it insets both sides equally,
-so a margin large enough to push a block towards one edge pushes it in from the other by exactly
-as much. Splitting "how wide" from "where" is what lets a run of credits sit hard against one
-side of the frame while still keeping a margin's worth of clear space off that side.
-
-`contentOffsetX` is the third of those and the crudest on purpose: the content's left edge plus a
-number of pixels, either way. It **translates**, and translates *everything the section draws* — a
-heading and the logo beside it move together, keeping the arrangement they were given — where
-narrowing the column instead would reflow the text and move each alignment by a different amount.
-Content nudged past the edge of its own box is drawn there rather than wrapped back inside it: the
-offset is a nudge, and one large enough to leave the canvas is one the preview shows immediately.
-A spacer draws nothing and a sticky block spans the canvas — its children carry offsets of their
-own — so neither reads it.
-
-`Entry::indent` is the same idea one level down: a count of steps, each `Section::indentStep` wide,
-that translates one entry's column within the list. Steps rather than pixels because what an indent
-is *for* is a list with a shape to it — a department over the names under it — and several entries
-line up only if the step is one decision about the list rather than a number typed into each row.
-It translates rather than narrows for the same reason the offset does, so a tab means the same
-thing in a centered list as in a left-aligned one. Every list shape reads it, the multi-column ones
-stepping the entry within its own column rather than off it.
+The plain fields of a section are described once, in `sectionFields()` (`model/Schema.hpp`): each
+`Field<Section>` knows its key, how to save, load and reset itself, its range or choices, and --
+`when(...)` -- which sections have a use for it. `Section::save`/`load` are a loop over that table
+plus the handful of parts that are not plain (styles that seed one another, entries, children), and
+the editor binds its ordinary rows to fields by key (see *Designer window*). A new setting is a
+member, a line in the table and, for a row in the editor, one more line there.
 
 ### Section types
 
@@ -165,6 +153,9 @@ stepping the entry within its own column rather than off it.
 | `SectionDivider` | no entries; lanes of lines and pieces of its own | an ornamental rule, symmetric by default; see below |
 | `Spacer` | nothing | a blank run of `spacerHeight` px |
 | `StickyBlock` | `children`: whole sections of its own | pins to the canvas while the roll runs past behind it; see below |
+| `Group` | `children` | lays them out one under the next inside its own box; see *Containers* |
+| `Row` ("Side by Side") | `children` | one cell each, side by side; see *Containers* |
+| `Table` | entries, read as cells under `tableColumns` | the four texts are the first four cells, `Entry::extra` the rest |
 | `Action` | `actions`: a list of actions, and `actionLine` | a marker with no height that runs its actions when it crosses a line on the canvas; see *Action sections* |
 
 ### Logo rows
@@ -883,6 +874,59 @@ A style's face travels as the face's own name (`style_name`) with `bold` and `it
 beside it rather than instead of it — they are what renders on a machine without that exact face,
 and they are the whole of what a reader older than the picker sees.
 
+### Containers
+
+`sectionHoldsSections` is true for `StickyBlock`, `Group` and `Row`, and `children` nests: a
+container holds containers, to `kMaxSectionDepth`, which is where the loader stops reading rather
+than recursing for as long as a hand-written file tells it to.
+
+Nothing about a child is special. `layoutSection` takes a `Frame` -- the part of the canvas it lays
+out in -- which is the whole canvas for a section in the roll, the container's content box for a
+group's child, and one cell for a row's. A row measures each cell first (the same call, no painter),
+takes the tallest as its height, and lays each out again at the offset `cellAlign` gives it; a cell's
+share of the width is its section's own `sectionWidth` against its neighbors', so the one number
+means "how wide" in both places. Markers in a row take no cell.
+
+A group or a row is one top-level section: one layer, one span for the pager, one cache key (the
+hash covers `children`). That is what keeps a group together on a page, and what makes the
+pager never split one. The layout tree still knows every section inside it: each `LayoutBox`
+carries the `path` of the section it belongs to, so the designer's preview selects and outlines a
+child of a container, not just the container.
+
+### Variables, markup and conditions
+
+`Document::resolved()` is the document as it is drawn, and the renderer never lays out anything
+else (`documentForDrawing`): `{name}` replaced from `variables` (saved, the roll's own) and then
+`ambientVariables` (never saved; `refreshAmbientVariables` asks the clock and the frontend),
+lists deduplicated and sorted, and a
+section whose `condition` fails marked invisible. Indices are unchanged, so everything that names
+a section by index still does. The document that is edited and saved is never touched, which is why
+a sort can be switched off again.
+
+Every text of the resolved document is **markup**, whichever way the roll is set: with
+`Document::markup` on, what was typed with its variables filled in (`expandVariables`, which
+escapes a value so that it reads as itself whatever it holds); with it off -- the default for a
+roll saved before schema 3 -- the text escaped whole (`escapeMarkup`). So the renderer has one
+thing to read and no flag to ask about.
+
+`parseMarkup` turns markup into a `RichText`: the words, and `TextRun`s over them -- bold, italic,
+or an inline icon over the one placeholder character holding its place. That is all the renderer is
+given (`prepareText`): a styled run becomes a `QTextLayout` format range, and an icon's placeholder
+is set transparent and letter-spaced to the icon's width, which `paintStyledLayout` then draws the
+icon over through `paintInkedArt` -- so wrapping, alignment and measuring need no notion of an
+inline object. Nothing is signaled in-band: an earlier cut marked runs with private-use characters
+in the string, which ate the same code points out of text set in an icon font.
+
+The source re-asks for ambient values once a second (`refreshAmbient`) and lays the roll out again
+only when the *resolved* content changed, so a `{time}` nobody typed costs nothing. A change to
+variables alone, from there or from `SetVariable`, never re-arms a running roll.
+
+### Built-in icons
+
+`src/icons/*.svg` is compiled in through `icons.qrc`. A logo path of `icon:<name>` is rendered by
+`LogoCache` at the height asked for as a white silhouette, and `paintLogo` draws a silhouette
+through the text style's ink rather than as a picture -- the same route a tinted bridge takes.
+
 ## Render pipeline
 
 ```
@@ -914,31 +958,72 @@ replaced caught all of that in whatever lay underneath; a picture of its own has
 itself, and too little room is a clipped glyph. Pictures stop at the ends of the strip, which is as far
 as the roll goes.
 
-**Chunks.** A picture is drawn in chunks of at most 1024 rows, and the chunk is the unit everything
-else works in: what is rasterized, cached, uploaded and evicted. A list of four hundred names is one
-section and far too tall to be one texture or one upload. At a fractional scale every chunk boundary is
-rounded down, so the chunks of a picture meet exactly whatever the scale.
+**Pieces.** A layer is not rasterized as one picture. `layout()` walks its tree and makes a
+`RollPiece` for every leaf that paints -- a line of text, a logo, a panel, a leader -- and the piece is
+the unit everything else works in: what is rasterized, cached, uploaded and evicted. (The code still
+calls its index a chunk: `chunkKey`, `ChunkPipeline`.) A leaf taller than 1024 rows, such as a panel
+behind a whole list, is cut into bands of that height. `rasterize` paints the one leaf into the
+piece's rows and nothing else.
 
-**A chunk is cut down to its ink.** A chunk is the canvas wide and a credit roll is mostly empty canvas
--- a centered name is a few hundred pixels of ink in a row nineteen hundred wide -- and everything a
-chunk costs after it is drawn is paid for its width. So `rasterize` crops each chunk to the box of its
-non-transparent pixels, keeping one transparent pixel round it so bilinear sampling fades out at the
-edge rather than repeating the last row of ink, and records where it sits in `QImage::offset()`. Every
-consumer fits its draws to that (`fitToPicture`). On a typical roll it is an order of magnitude less
-memory and upload, for about a millisecond per chunk on the render thread.
+**A piece is keyed by what it draws, not where it sits.** A text leaf's key is its text, style, width
+and kind; a logo's is its file, size and ink; a panel's is its settings and size; a leader's is the
+section's bridge settings and width. The key also takes the fraction of a pixel the leaf starts on
+and what is clipped of it, since those change its pixels, and nothing else of its position. So
+editing one name in a list of four hundred redraws that name -- every line below it moved, and kept
+its picture -- and a line that reads the same as another shares its picture and its texture. A leaf
+with no key of its own falls back to its section's key and its place in the tree, which is always
+right and merely redraws with the section.
 
-**A long list paints only the rows a chunk shows.** Painting every row of a four-hundred-name list into
-every one of its chunks, and letting the clip discard nearly all of it, made the list cost its length
-squared. The layout pass records each row's height (`RowLedger`), and painting a chunk skips the rows
-that cannot reach it by those heights -- grown by everything the section paints outside a row -- and
-paints only the rest. Rows are still placed from exact heights, so nothing below a skipped row moves.
+**A piece is cut down to its ink.** `rasterize` crops each piece to the box of its non-transparent
+pixels, keeping one transparent pixel round it so bilinear sampling fades out at the edge rather than
+repeating the last row of ink, and records where it sits in `QImage::offset()`. Every consumer fits
+its draws to that (`fitToPicture`).
 
-**Two-pass layout, kept.** `layoutSection()` takes an optional `QPainter`; with a null painter it
-measures, with a painter it draws. Both passes run the identical code, so measurement and painting
-cannot drift apart. The split into layout and painting is made at the section boundary -- the layout
-pass produces placed layers and boxes, painting consumes one layer at a time -- rather than by turning
-every text run, gradient and shadow into data for a separate painter to replay, which nothing would
-consume and which would put the renderer's fidelity at risk for no gain.
+**Groups.** Pieces lie over one another -- type over a panel -- so they are drawn in tree order, and
+anything applied to more than one of them has to be applied to the result. Each `DrawItem` carries a
+`group` (the roll, a card, a page) and `drawRuns` splits a draw list into runs of one group shown
+alike. A run at full strength with no edge fade is drawn straight on. Any other is put together
+first and then shown: `paintDrawList` uses a buffer over the rows the run covers; `video_render`
+draws the run into a canvas-size float render target in linear light and shows that with the
+shader's `Composite` technique, which applies opacity and the edge fade. Without this a card half
+way through its fade would show its panel through its type.
+
+**Atlas pages.** On the GPU a piece is not a texture of its own. `placeOnPage` packs pieces into
+2048x1024 pages in shelves, a clear pixel apart, by copying each uploaded picture into the page
+(`gs_copy_texture_region`), and `QuadBatch` sends the draws that follow one another from the same
+texture as one draw call -- so a screen of names is one call rather than one a name. A place on a page
+is never used twice; a page is released whole once nothing on it has been wanted for two seconds
+(`sweep`), which suits a roll, since what was uploaded together stops being wanted together. Two
+kinds of picture keep a texture to themselves: one taller than 256 rows, and one with ink on its
+edge -- a band of a tall panel, which meets its neighbour exactly only because sampling past a
+texture's edge repeats it, where on a page it would fade into the gap. The price is memory: a page
+is 8 MB however full it is.
+
+Qt blends antialiased type onto an
+opaque surface with gamma correction but onto a transparent one without, so the edges of type over
+an opaque panel are a shade thinner in the QPainter preview than when both were one picture; the GPU
+blends the two in linear light.
+
+**Laid out once, into a tree.** `layoutSection` measures and places a section and appends a
+`LayoutNode` for it: a rectangle, the section it stands for, children, and at the leaves a `paint`
+closure that draws one thing -- a line of text, a logo, a panel, a leader -- at the place layout gave
+it. Nothing is laid out twice: an earlier cut ran the same function once with no painter to measure
+and again with one to draw, for every chunk of every picture. Rasterizing is then nothing but calling one
+leaf's closure (see Pieces above), so a four-hundred-name list never paints a row nobody asked for.
+A panel that sits behind something whose size is
+only known once it is laid out is added after it and moved before it in the child list (`slipUnder`),
+rather than measured first.
+
+Everything else a layout reports is read off the same tree by `flatten`: the boxes the designer's
+overlay and hit-testing use (each with its section's path), animated logos, sticky blocks and the
+cues of action markers. A row of side-by-side cells lays each cell out once and shifts its node to
+the height the tallest one gave. Paint closures resolve logos and SVG art through the `Tools` they
+are handed at paint time, not at layout time, which is what keeps file-dependency recording (below)
+inside the rasterize that reads the file.
+
+The renderer switches on a section's `kind`. A heading is one path -- the plain shapes are the
+title/subtitle stack with an empty subtitle -- and every list is one grid of rows and cells in which
+only the cell differs by `SectionListContent`; a list that does not use columns is the grid with one.
 
 **Content keys.** Every layer carries a hash of everything its pixels depend on: the section as
 written, every style and panel it draws with as resolved through the presets (so editing a preset
@@ -991,10 +1076,10 @@ card about to come up -- and, for a loop nearing the end of a pass, the opening 
 nobody is looking at asks only for what is on its canvas now.
 
 **Residency.** Textures are kept by chunk key rather than by layout, so a rebuilt roll finds every
-section it did not change already on the GPU. A chunk drawn in this frame goes up whatever the budget
-says; anything ahead of need waits for a video frame whose one upload has not been spent -- per video
-frame, not per `video_render`, since a source in Studio Mode, on a projector and in the multiview is
-rendered several times a frame. A texture nobody has wanted for two seconds is released.
+section it did not change already on the GPU. A piece drawn in this frame goes up whatever the budget
+says; anything ahead of need goes up until the video frame has spent half a megabyte on it -- many
+lines, or one band of a panel -- per video frame, not per `video_render`, since a source in Studio
+Mode, on a projector and in the multiview is rendered several times a frame. A texture nobody has wanted for two seconds is released.
 
 Only a source something is showing is rendered, and every source is ticked -- a credit roll spends
 nearly all of a broadcast in a scene nobody is in. So finished pictures are collected in `video_tick`
@@ -1090,9 +1175,13 @@ speed multiplier or a play-once means.
 A roll scrolls past. What it could not do is hold: a closing card that stays on the frame while the
 last of the credits runs up behind it, and then ends the roll when it has been up long enough.
 
-`StickyBlock` is a section that holds other sections (`children`, one level deep — a block inside a
-block is a second kind of position with a second set of rules, and the loader drops any that turns
-up). It is laid into the roll like any other section and takes exactly the room its content would
+A block may sit inside a group, a row or another block. Its placement records the block it rides
+in (`StickyBlockPlacement::parent`), the section it was laid out from and the frame it was laid out
+in, and the timeline carries a nested block with its parent (`carrierTopAt`) until it reaches a pin
+of its own: a parent that pins short of that holds the child where it rests, and lets it go on up
+when the parent is released. A block inside one that is not up is not up, and fades with it.
+
+`StickyBlock` is a section that holds other sections (`children`). It is laid into the roll like any other section and takes exactly the room its content would
 have taken inline, so nothing above or below it moves for the feature, and it travels up with the
 roll until its slot reaches the anchor. Then it detaches.
 
@@ -1373,15 +1462,21 @@ The editor keeps one widget set and hides the rows that do not apply to the sele
 (`QFormLayout::setRowVisible`, Qt 6.4+) rather than rebuilding, which keeps focus and scroll
 position stable while clicking down the section list.
 
-**The picker asks three easy questions rather than one hard one.** Twenty types in one list is
-every shape the roll can hold and no way to find the one wanted, because they are not twenty
-different things: they are two headings, a list, a bridged row and three others, crossed with
+**The picker asks three easy questions rather than one hard one.** Thirty-odd types in one list is
+every shape the roll can hold and no way to find the one wanted, because they are not thirty
+different things: they are two headings, a list, a bridged row and a few others, crossed with
 whether a subtitle is stacked under it, whether a logo sits beside it, what a list holds and how
-many columns it runs over. So the picker offers seven base types with those switches beside it, and
-`composeSectionType`/`decomposeSectionType` map between the two. Both live in the model, because
-taking a type apart is a property of the type table rather than of this window, and because a
-mapping that has to be exactly reversible is worth a test that needs no window on screen. Nothing
-about persistence changes: the document still carries all twenty ids.
+many columns it runs over. So the picker offers the base types with those switches beside it, and
+the switches *are* the model: the editor builds a `SectionShape` from them and `typeOf` names it
+(`composedType`), `baseTypeOf` says which base a shape is shown under. Nothing about persistence
+changes: the document still carries a type id per section.
+
+**Plain rows are bound to the schema.** A spin box, check box or combo that is nothing but a widget
+over one field is listed once, by the field's key (`boundRows`). Showing a section, reading it back
+and deciding whether the row applies are three loops over that list: the value goes through
+`Field::get`/`set`, and visibility is the field's own `uses` predicate asked of the section as the
+editor currently has it. Rows with behavior of their own -- the text boxes, the logo pickers, the
+bridge art that changes what other rows mean -- are still written by hand.
 
 **The settings are dealt out into four tabs rather than stacked in one column** — *Content*,
 *Layout*, *Style*, *Background* (`EditorTab`). Fifteen groups one under the next was everything
@@ -1463,22 +1558,31 @@ table the *Content* page is showing is the one thing on it worth growing, so it 
 slack instead whenever the selected type has one, and asks for enough height to read a run of
 entries at a glance.
 
-**A sticky block's children are branches off it, and fold away.** The list stays a `QListWidget`:
-a roll is a run of sections with one shallow exception in it, and a tree would trade the
-drag-and-drop reordering that already works for one that has to be taught which drops mean what.
-So a child row is drawn with a `├─`/`└─` branch, a block's own row carries a `▾`/`▸` and a count of
-what it holds, and every other top-level row takes a blank of the same width so the names line up.
-Folding hides the child rows rather than removing them, so every row index still means the path it
-always did. The fold lives on the section (`Section::childrenCollapsed`) and is deliberately
-neither saved nor loaded: it is view state like a settings group's fold, but keeping it on the
-section is what carries it through a move, a duplicate and an undo step without a table of row
-numbers to remap at each of them. Two consequences are handled where they arise: a selection folded
-away moves up to the block that folded it, since the editor must never be working on a row the list
-is not showing; and a drop just under a *folded* block lands after the block rather than inside it,
-because one row standing for the whole block is not an invitation into a fold the user has just put
-away. The click is caught in `SectionListWidget::mousePressEvent` — a press is where a drag starts,
-so there is nothing later to ask — and which rows carry an arrow is marked on the item, leaving the
-list knowing nothing about what a section is.
+**The section list is a tree over the document.** `SectionTreeModel` is a `QAbstractItemModel`
+whose rows are the document's sections and whose children are `Section::children`, shown in a
+`QTreeView` through a `QSortFilterProxyModel` that is the filter box. It holds no sections of its
+own, so there is still one order and it is the document's; what the tree brings is the indentation,
+the fold arrows and the drop positions that were once drawn and worked out by hand. An index
+carries the *path* of what holds its row, never a pointer to it: the sections are implicitly shared
+with every undo step, and the first edit after a snapshot moves them all.
+
+Every change of shape is a model reset, a move included. A path is a section's place rather than
+its identity, so there is nothing to tell a view which of its rows a moved container's children
+became, and the designer has to be able to put the selection and the folds back from the document
+for an undo step anyway — so that is what it does after each one (`refreshSectionList`,
+`syncFolds`). The fold therefore still lives on the section (`Section::childrenCollapsed`),
+deliberately neither saved nor loaded: it is view state like a settings group's fold, but keeping it
+on the section is what carries it through a move, a duplicate and an undo step. The tree reports a
+fold and the dialog writes it down; a filter opens whatever it finds, and nothing folded while one
+is up is remembered. A selection folded away moves up to the container that folded it, since the
+editor must never be working on a row the list is not showing.
+
+The model is under `ui/` but includes none of it, and carries no `Q_OBJECT`, so the offscreen
+harness compiles it directly and runs Qt's model tester over it. The two things it would have
+signalled are plain callbacks instead: `aboutToMove`, where the dialog takes the undo step for a
+move whoever started it, and `moved`. The one click the tree knows nothing about, the eye, is caught
+in `SectionTreeView::mousePressEvent` — a press is where a drag starts, so there is nothing later
+to ask.
 
 **A table can be taken out into a window of its own.** The editor pane is a third of a designer
 wide and a cast list is two hundred rows long, so the entry table carries a *Bigger...* button that opens the table itself — reparented into a modal
@@ -1507,9 +1611,11 @@ Preview re-renders are debounced by
 250 ms so typing does not re-rasterize the strip on every keystroke, and the render itself
 happens off-thread, so even a roll that takes seconds to rasterize leaves the window usable.
 
-Sections reorder by drag-and-drop as well as by the move buttons. The list widget reports
-the drop rather than performing it — the document owns the order, and letting the view
-rearrange its own items too would leave two orders to reconcile.
+Sections reorder by drag-and-drop as well as by the move buttons, and both are the model's
+`moveRows`. A drop between two rows lands there, in whatever holds them; a drop on a container goes
+to the end of what it holds. `canMove` is the one place that says no: only a container holds
+sections, nothing goes inside itself, and nothing goes deeper than `kMaxSectionDepth`. The drop is
+never reported to the view as done, because a view told a move succeeded removes the row it dragged.
 
 **Undo** is a stack of whole-document snapshots covering exactly what the designer owns:
 sections and style presets. Snapshots rather than command objects because a document is a
@@ -1649,6 +1755,26 @@ Bridged, title/subtitle for a title/subtitle list, path/height for logo lists, t
 branch off `sectionUsesSecondaryText` and differ only in what the fields are called, which is
 what makes a spreadsheet of roles and names import into either shape unchanged. Import
 replaces or appends, per a checkbox.
+
+**A list is bound to its source.** What an import leaves on the section is a `ListBinding`: the
+source, how each column is read, whether the first row is a header, and whether to read it again
+each time the roll starts. The entries the section holds are the last rows the source gave, saved
+with the roll -- so a roll draws the same with the sheet unreachable, and reading the source is
+never on the path to a frame. A source is one of three things:
+
+- a file, or an http(s) address (`readListSource`, `util/ListSource`); a Google Sheets link is
+  rewritten to the sheet's CSV export. Read by **Re-sync** in the designer (on the UI thread, behind
+  the button the user pressed), by the `RefreshLists` vendor request, and at each start for a
+  binding marked `live` -- those two on Qt's thread pool (`refreshLists`), which reads the roll's
+  settings again once the rows are in, fills the lists (`Document::fillLists`) and hands the result
+  to `obs_source_update`. A source that cannot be read logs a warning and leaves its lists alone;
+- `feed:name`, which is never read: rows arrive by the `SetList` vendor request, as delimited text,
+  and go to every list bound to that feed through the list's own mapping -- in place of what it
+  holds or appended to it. With no mapping the columns are an entry's cells in order.
+
+New rows are data from outside, like a variable: `update` compares the new content against the old
+with its variables and bound rows carried over (`takeBoundRows`), and when nothing else differs the
+roll is laid out again under the frame and carries on rather than restarting.
 
 The mapping sits in a panel beside the preview rather than in a strip above it: one row per
 column, scrolling down as far as the file is wide, so a dozen-column spreadsheet needs no
@@ -1825,11 +1951,12 @@ same reason: reporting it would send the user after a font nothing uses.
    a CJK family costs its full size in every scene collection that carries it and may not fit
    under the per-file cap at all. Subsetting means rewriting the font's own tables, and a roll
    that renders every glyph but one is worse than one that reports the family as uncarried.
-2. **Undo does not reach across Apply.** The stack is per-designer-window and starts empty
-   each time the window opens; Cancel still discards everything since the last Apply.
-3. **One ending action per source.** A roll that needs to do two things at its end can put an
-   Action section after its last credit with a line at the top edge, or chain them through the
-   `credits_finished` signal.
+2. **Undo history lasts as long as OBS does.** A roll's undo and redo stacks are handed to the next
+   designer window opened on it (`undoHistories`, keyed by source UUID) when that window finds the
+   roll as the last one left it; they are not written to disk, and a window cancelled with changes
+   unapplied leaves none.
+3. **A nested marker's timing is piecewise.** `cueCrossing` walks the corners of a nested block's
+   path; logos inside nested blocks still start by the roll's own position.
 4. **An animated logo is bounded by what fits in memory.** Every frame is decoded up front at
    the drawn size, so artwork longer than 30 seconds (or 1800 frames, or 256 MB of frames)
    plays only its first part. This is a deliberate trade — see *Animated logos* — but it does
@@ -1845,9 +1972,9 @@ same reason: reporting it would send the user after a font nothing uses.
    different settings per entry is honored; the editor writes one set of settings to every
    logo in a section, because a loop switch on each of twelve sponsor cells is a column of
    checkboxes nobody wants to fill in.
-7. **A sticky block is one level deep.** A block cannot hold another block: pinning something to
-   something already pinned is a second set of pinning rules, not a rendering problem, and nobody
-   has asked for it.
+7. **Inline icons follow the line, not the effects path exactly.** An icon in text is inked as art
+   (`paintInkedArt`), so its outline grows outward the way a logo's does rather than being stroked
+   with the glyphs.
 8. **A panel's outset is bounded by the roll.** A panel paints outside its own box, but the strip is
    exactly as tall as the layout made it — so an outset on the very first or very last section has
    nothing outside the roll to be drawn into and is cut there. The lead-in, the lead-out and a
@@ -1867,6 +1994,20 @@ same reason: reporting it would send the user after a font nothing uses.
    happens.
 
 ### Addressed since the first cut
+
+- Five structural changes with no change to what a saved roll draws (the harness's pictures are
+  byte-identical across them): layout produces a tree that painting, culling and the designer's
+  boxes all read (*Render pipeline*); a section is a shape rather than one of thirty type names, and
+  the renderer has one heading path and one list grid (*Data model*); plain fields are described
+  once in a schema that persistence and the editor's rows both run off; markup is parsed into text
+  runs instead of marker characters (*Variables, markup and conditions*); and the designer's section
+  list is a `QAbstractItemModel` over the document (*Designer window*).
+
+- Containers (`Group`, `Row`), `Table`, nested sticky blocks, variables and inline markup, the
+  built-in icon pack, typography options (letter spacing, case, shrink to fit), list options (sort,
+  dedupe, balanced columns, conditions, lists bound to a file, a link or a websocket feed), fitting to a media source's
+  length, and a list of further ending actions (`Document::endingActions`, edited from the Roll
+  menu and run from `advance` by their own delays). Undo now outlives the window.
 
 - Three playback features, all of them playback settings rather than content -- `contentOnly` blanks
   them, so changing one lays nothing out again and the source rebuilds only its timeline.
@@ -1952,7 +2093,7 @@ same reason: reporting it would send the user after a font nothing uses.
 - The section editor's style groups fold away like the rows above them, and a group can now be both
   switched off and folded — the checkbox and the disclosure triangle side by side, saying different
   things.
-- The section editor asks for a base type and a few switches rather than one of twenty types, and
+- The section editor asks for a base type and a few switches rather than one of thirty-odd types, and
   its rows are gathered into groups that fold away, every one of them opening folded.
 - Adding or duplicating a section asks what it is called, so a roll of forty reads as a list of
   names rather than of types. The name is optional and the field stays in the editor for changing
@@ -2058,7 +2199,7 @@ that the leader hangs a fixed distance below the top line of the block, and that
 asserted now, with the two regimes checked separately underneath it.
 
 Renderer and parser changes before the harness existed were validated with the same approach in
-an ad-hoc form, covering the `obs_data` round trip for all twenty section types, measure/render
+an ad-hoc form, covering the `obs_data` round trip for every section type, measure/render
 agreement, tile contiguity and the tile-height cap, alpha format, hidden-section handling,
 and the CSV parser's quoting/line-ending/delimiter-detection cases.
 

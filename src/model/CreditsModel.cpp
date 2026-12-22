@@ -20,11 +20,17 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "model/DividerDesigns.hpp"
 #include "model/StyleLibrary.hpp"
+#include "util/NaturalOrder.hpp"
+
+#include <obs-frontend-api.h>
 
 #include <obs.hpp>
 #include <plugin-support.h>
 
+#include <QDateTime>
 #include <QFileInfo>
+#include <QLocale>
+#include <QSet>
 
 #include <algorithm>
 #include <cmath>
@@ -39,78 +45,69 @@ struct SectionTypeInfo {
 	SectionType type;
 	const char *id;
 	const char *name;
-	bool text;
-	bool logos;
-	bool entries;
-	bool columns;
-	bool subtitles;
+	SectionShape shape;
 };
 
-/* Listed in the order the designer's "Add Section" menu presents them. */
+constexpr SectionShape heading(bool title, bool subtitle, SectionLogo logo)
+{
+	return SectionShape{SectionKind::Heading, title, subtitle, logo};
+}
+
+constexpr SectionShape list(SectionListContent content, bool multiColumn)
+{
+	return SectionShape{SectionKind::List, true, false, SectionLogo::None, content, multiColumn};
+}
+
+constexpr SectionShape only(SectionKind kind)
+{
+	return SectionShape{kind};
+}
+
+/*
+ * Every name a shape goes by, in the order the designer's "Add Section" menu presents them. What a
+ * type uses -- text, logos, entries, columns, subtitles -- is asked of its shape, not listed here.
+ */
 const SectionTypeInfo kSectionTypes[] = {
-	{SectionType::Title, "title", "Title", true, false, false, false, false},
-	/*
-	 * The subtitle variants say yes to `subtitles` without saying yes to `entries`: the flag is
-	 * about a subtitle being stacked under a title, which a single heading does as much as a list
-	 * of pairs does, and it is what gives `subtitleGap` and `subtitleFirst` something to act on.
-	 */
-	{SectionType::TitleWithSubtitle, "title_with_subtitle", "Title w/ Subtitle", true, false, false, false, true},
-	{SectionType::TitleWithLogo, "title_with_logo", "Title w/ Logo", true, true, false, false, false},
-	{SectionType::TitleWithSubtitleAndLogo, "title_with_subtitle_logo", "Title w/ Subtitle & Logo", true, true,
-	 false, false, true},
-	{SectionType::LogoTitle, "logo_title", "Logo Title", false, true, false, false, false},
-	{SectionType::Header, "header", "Header", true, false, false, false, false},
-	{SectionType::HeaderWithSubtitle, "header_with_subtitle", "Header w/ Subtitle", true, false, false, false,
-	 true},
-	{SectionType::HeaderWithLogo, "header_with_logo", "Header w/ Logo", true, true, false, false, false},
-	{SectionType::HeaderWithSubtitleAndLogo, "header_with_subtitle_logo", "Header w/ Subtitle & Logo", true, true,
-	 false, false, true},
-	{SectionType::LogoHeader, "logo_header", "Logo Header", false, true, false, false, false},
-	{SectionType::Bridged, "bridged", "Text to Text Bridged", true, false, true, false, false},
-	{SectionType::TextList, "text_list", "Text List", true, false, true, false, false},
-	{SectionType::TitleSubtitleList, "title_subtitle_list", "Title and Subtitle List", true, false, true, false,
-	 true},
-	{SectionType::LogoList, "logo_list", "Logo List", false, true, true, false, false},
-	{SectionType::MultiTextList, "multi_text_list", "Multi-List of Text", true, false, true, true, false},
-	{SectionType::MultiTitleSubtitleList, "multi_title_subtitle_list", "Title and Subtitle Multi-List", true, false,
-	 true, true, true},
-	{SectionType::MultiLogoList, "multi_logo_list", "Multi-List of Logos", false, true, true, true, false},
-	/*
-	 * A stack answers yes to `subtitles` because its second line *is* the subtitle of a pair --
-	 * same field, same style, same `subtitleGap` -- with two more lines under it.
-	 */
-	{SectionType::StackedList, "stacked_list", "Stacked List", true, false, true, false, true},
-	{SectionType::MultiStackedList, "multi_stacked_list", "Stacked Multi-List", true, false, true, true, true},
-	/* A card is a title/subtitle pair with a picture over it, so it says yes to both. */
-	{SectionType::CardList, "card_list", "Image Card List", true, true, true, false, true},
-	{SectionType::MultiCardList, "multi_card_list", "Image Card Multi-List", true, true, true, true, true},
-	{SectionType::IconList, "icon_list", "Icon List", true, true, true, false, false},
-	{SectionType::MultiIconList, "multi_icon_list", "Icon Multi-List", true, true, true, true, false},
-	/*
-	 * Prose and a QR code both set text -- the paragraphs, the code's caption -- and nothing else
-	 * this table asks about. The code itself is neither a logo (there is no file) nor text.
-	 */
-	{SectionType::Paragraph, "paragraph", "Paragraph", true, false, false, false, false},
-	{SectionType::QrCode, "qr_code", "QR Code", true, false, false, false, false},
-	/*
-	 * Every flag is false: a divider has no section text, no section logo and no entry list.
-	 * The text and the logos it can carry live in its own center stack, which is a different
-	 * shape from an entry list and is edited by a table of its own -- so answering yes to any
-	 * of these would hand the divider the rows and the buttons belonging to a list it does not
-	 * have. What it does show is decided by type in SectionEditor::applyTypeVisibility.
-	 */
-	{SectionType::SectionDivider, "section_divider", "Section Divider", false, false, false, false, false},
-	{SectionType::Spacer, "spacer", "Spacer", false, false, false, false, false},
-	/*
-	 * Every flag is false for the same reason a divider's are: a sticky block has no content of
-	 * its own at all. What it holds is whole sections, each of which answers these questions for
-	 * itself, so a block claiming to carry text or a list would be claiming its children's.
-	 */
-	{SectionType::StickyBlock, "sticky_block", "Sticky Ending Block", false, false, false, false, false},
-	/* A marker with no content at all: it is the actions it runs. */
-	{SectionType::Action, "action", "Action", false, false, false, false, false},
-	/* Another marker, read only by a roll played as pages. */
-	{SectionType::PageBreak, "page_break", "Page Break", false, false, false, false, false},
+	{SectionType::Title, "title", "Title", heading(true, false, SectionLogo::None)},
+	{SectionType::TitleWithSubtitle, "title_with_subtitle", "Title w/ Subtitle",
+	 heading(true, true, SectionLogo::None)},
+	{SectionType::TitleWithLogo, "title_with_logo", "Title w/ Logo", heading(true, false, SectionLogo::Beside)},
+	{SectionType::TitleWithSubtitleAndLogo, "title_with_subtitle_logo", "Title w/ Subtitle & Logo",
+	 heading(true, true, SectionLogo::Beside)},
+	{SectionType::LogoTitle, "logo_title", "Logo Title", heading(true, false, SectionLogo::Only)},
+	{SectionType::Header, "header", "Header", heading(false, false, SectionLogo::None)},
+	{SectionType::HeaderWithSubtitle, "header_with_subtitle", "Header w/ Subtitle",
+	 heading(false, true, SectionLogo::None)},
+	{SectionType::HeaderWithLogo, "header_with_logo", "Header w/ Logo", heading(false, false, SectionLogo::Beside)},
+	{SectionType::HeaderWithSubtitleAndLogo, "header_with_subtitle_logo", "Header w/ Subtitle & Logo",
+	 heading(false, true, SectionLogo::Beside)},
+	{SectionType::LogoHeader, "logo_header", "Logo Header", heading(false, false, SectionLogo::Only)},
+	{SectionType::Bridged, "bridged", "Text to Text Bridged", only(SectionKind::Bridged)},
+	{SectionType::TextList, "text_list", "Text List", list(SectionListContent::Text, false)},
+	{SectionType::TitleSubtitleList, "title_subtitle_list", "Title and Subtitle List",
+	 list(SectionListContent::Pairs, false)},
+	{SectionType::LogoList, "logo_list", "Logo List", list(SectionListContent::Logos, false)},
+	{SectionType::MultiTextList, "multi_text_list", "Multi-List of Text", list(SectionListContent::Text, true)},
+	{SectionType::MultiTitleSubtitleList, "multi_title_subtitle_list", "Title and Subtitle Multi-List",
+	 list(SectionListContent::Pairs, true)},
+	{SectionType::MultiLogoList, "multi_logo_list", "Multi-List of Logos", list(SectionListContent::Logos, true)},
+	{SectionType::StackedList, "stacked_list", "Stacked List", list(SectionListContent::Stacks, false)},
+	{SectionType::MultiStackedList, "multi_stacked_list", "Stacked Multi-List",
+	 list(SectionListContent::Stacks, true)},
+	{SectionType::CardList, "card_list", "Image Card List", list(SectionListContent::Cards, false)},
+	{SectionType::MultiCardList, "multi_card_list", "Image Card Multi-List", list(SectionListContent::Cards, true)},
+	{SectionType::IconList, "icon_list", "Icon List", list(SectionListContent::Icons, false)},
+	{SectionType::MultiIconList, "multi_icon_list", "Icon Multi-List", list(SectionListContent::Icons, true)},
+	{SectionType::Paragraph, "paragraph", "Paragraph", only(SectionKind::Paragraph)},
+	{SectionType::QrCode, "qr_code", "QR Code", only(SectionKind::QrCode)},
+	{SectionType::SectionDivider, "section_divider", "Section Divider", only(SectionKind::Divider)},
+	{SectionType::Spacer, "spacer", "Spacer", only(SectionKind::Spacer)},
+	{SectionType::StickyBlock, "sticky_block", "Sticky Ending Block", only(SectionKind::Sticky)},
+	{SectionType::Action, "action", "Action", only(SectionKind::Action)},
+	{SectionType::PageBreak, "page_break", "Page Break", only(SectionKind::PageBreak)},
+	{SectionType::Group, "group", "Group", only(SectionKind::Group)},
+	{SectionType::Row, "row", "Side by Side", only(SectionKind::Row)},
+	{SectionType::Table, "table", "Table", only(SectionKind::Table)},
 };
 
 const SectionTypeInfo &sectionTypeInfo(SectionType type)
@@ -137,6 +134,57 @@ void saveArray(obs_data_t *parent, const char *name, int count, void (*writer)(o
 	}
 	obs_data_set_array(parent, name, array);
 }
+
+/* Every item of the array `name`, in order; nothing when there is no such array. */
+template<typename Visit> void loadArray(obs_data_t *parent, const char *name, Visit visit)
+{
+	OBSDataArrayAutoRelease array = obs_data_get_array(parent, name);
+	const size_t count = array ? obs_data_array_count(array) : 0;
+	for (size_t i = 0; i < count; ++i) {
+		OBSDataAutoRelease item = obs_data_array_item(array, i);
+		visit(item.Get());
+	}
+}
+
+/* A list of strings, written only when it holds any. */
+void saveStrings(obs_data_t *parent, const char *name, const QStringList &values)
+{
+	if (values.isEmpty())
+		return;
+	saveArray(
+		parent, name, values.size(),
+		[](obs_data_t *item, int index, const void *context) {
+			obs_data_set_string(item, "v",
+					    static_cast<const QStringList *>(context)->at(index).toUtf8().constData());
+		},
+		&values);
+}
+
+QStringList loadStrings(obs_data_t *parent, const char *name)
+{
+	QStringList values;
+	loadArray(parent, name,
+		  [&](obs_data_t *item) { values.append(QString::fromUtf8(obs_data_get_string(item, "v"))); });
+	return values;
+}
+
+/* A table of ids for an enum whose values count up from zero. */
+template<typename T, size_t N> T enumFromId(const char *const (&ids)[N], const char *id, T fallback)
+{
+	for (size_t i = 0; id && i < N; ++i) {
+		if (strcmp(ids[i], id) == 0)
+			return static_cast<T>(i);
+	}
+	return fallback;
+}
+
+const char *const kEntrySortIds[] = {"none", "ascending", "descending"};
+const char *const kEntrySortKeyIds[] = {"text", "last_word", "secondary"};
+const char *const kSectionConditionIds[] = {"always", "has_content", "variable_set", "variable_empty"};
+const char *const kTextCaseIds[] = {"mixed", "upper", "lower", "title", "small_caps"};
+
+/* How deep the section being loaded is nested; see kMaxSectionDepth. */
+thread_local int loadDepth = 0;
 
 } // namespace
 
@@ -174,44 +222,285 @@ const QVector<SectionType> &allSectionTypes()
 	return types;
 }
 
-bool sectionUsesText(SectionType type)
+SectionShape shapeOf(SectionType type)
 {
-	return sectionTypeInfo(type).text;
+	return sectionTypeInfo(type).shape;
 }
 
-bool sectionUsesLogos(SectionType type)
+SectionType typeOf(const SectionShape &shape)
 {
-	return sectionTypeInfo(type).logos;
+	if (shape.isHeading()) {
+		if (shape.logo == SectionLogo::Only)
+			return shape.title ? SectionType::LogoTitle : SectionType::LogoHeader;
+		if (shape.subtitle && shape.logo == SectionLogo::Beside)
+			return shape.title ? SectionType::TitleWithSubtitleAndLogo
+					   : SectionType::HeaderWithSubtitleAndLogo;
+		if (shape.subtitle)
+			return shape.title ? SectionType::TitleWithSubtitle : SectionType::HeaderWithSubtitle;
+		if (shape.logo == SectionLogo::Beside)
+			return shape.title ? SectionType::TitleWithLogo : SectionType::HeaderWithLogo;
+		return shape.title ? SectionType::Title : SectionType::Header;
+	}
+
+	/* Every other name is its kind, and a list's is its kind, what it holds and whether it has columns. */
+	for (const auto &info : kSectionTypes) {
+		if (info.shape.kind == shape.kind && (!shape.isList() || (info.shape.content == shape.content &&
+									  info.shape.multiColumn == shape.multiColumn)))
+			return info.type;
+	}
+	return SectionType::Title;
 }
 
-bool sectionUsesEntries(SectionType type)
+SectionType baseTypeOf(const SectionShape &shape)
 {
-	return sectionTypeInfo(type).entries;
+	if (shape.isHeading())
+		return shape.title ? SectionType::Title : SectionType::Header;
+	return shape.isList() ? SectionType::TextList : typeOf(shape);
 }
 
-bool sectionUsesColumns(SectionType type)
+bool SectionShape::operator==(const SectionShape &other) const
 {
-	return sectionTypeInfo(type).columns;
+	return typeOf(*this) == typeOf(other);
 }
 
-bool sectionUsesSubtitles(SectionType type)
+bool SectionShape::usesText() const
 {
-	return sectionTypeInfo(type).subtitles;
+	switch (kind) {
+	case SectionKind::Heading:
+		return logo != SectionLogo::Only;
+	case SectionKind::List:
+		return content != SectionListContent::Logos;
+	case SectionKind::Bridged:
+	case SectionKind::Paragraph:
+	case SectionKind::Table:
+	case SectionKind::QrCode:
+		return true;
+	default:
+		return false;
+	}
 }
 
-bool sectionStacksLines(SectionType type)
+bool SectionShape::usesLogos() const
 {
-	return type == SectionType::StackedList || type == SectionType::MultiStackedList;
+	if (isHeading())
+		return logo != SectionLogo::None;
+	return holds(SectionListContent::Logos) || usesCards() || usesIcons();
 }
 
-bool sectionUsesCards(SectionType type)
+bool SectionShape::usesSubtitles() const
 {
-	return type == SectionType::CardList || type == SectionType::MultiCardList;
+	/* A stack's second line *is* the subtitle of a pair, and a card is a pair with a picture over it. */
+	if (isHeading())
+		return subtitle && logo != SectionLogo::Only;
+	return holds(SectionListContent::Pairs) || stacksLines() || usesCards();
 }
 
-bool sectionUsesIcons(SectionType type)
+const char *entrySortId(EntrySort sort)
 {
-	return type == SectionType::IconList || type == SectionType::MultiIconList;
+	return kEntrySortIds[static_cast<int>(sort)];
+}
+
+EntrySort entrySortFromId(const char *id, EntrySort fallback)
+{
+	return enumFromId(kEntrySortIds, id, fallback);
+}
+
+const char *entrySortKeyId(EntrySortKey key)
+{
+	return kEntrySortKeyIds[static_cast<int>(key)];
+}
+
+EntrySortKey entrySortKeyFromId(const char *id, EntrySortKey fallback)
+{
+	return enumFromId(kEntrySortKeyIds, id, fallback);
+}
+
+const char *sectionConditionId(SectionCondition condition)
+{
+	return kSectionConditionIds[static_cast<int>(condition)];
+}
+
+SectionCondition sectionConditionFromId(const char *id, SectionCondition fallback)
+{
+	return enumFromId(kSectionConditionIds, id, fallback);
+}
+
+const char *textCaseId(TextCase textCase)
+{
+	return kTextCaseIds[static_cast<int>(textCase)];
+}
+
+TextCase textCaseFromId(const char *id, TextCase fallback)
+{
+	return enumFromId(kTextCaseIds, id, fallback);
+}
+
+namespace {
+
+/* The characters a backslash makes literal. */
+bool escapable(QChar c)
+{
+	return c == QLatin1Char('\\') || c == QLatin1Char('{') || c == QLatin1Char('*');
+}
+
+} // namespace
+
+QString escapeMarkup(const QString &text)
+{
+	QString out;
+	out.reserve(text.size());
+	for (const QChar c : text) {
+		if (escapable(c))
+			out += QLatin1Char('\\');
+		out += c;
+	}
+	return out;
+}
+
+QString expandVariables(const QString &text, const QVector<Variable> &variables, bool asMarkup)
+{
+	QString out;
+	out.reserve(text.size());
+	const int size = text.size();
+
+	for (int i = 0; i < size; ++i) {
+		const QChar c = text.at(i);
+
+		if (c == QLatin1Char('\\') && i + 1 < size && escapable(text.at(i + 1))) {
+			if (asMarkup)
+				out += c;
+			out += text.at(++i);
+			continue;
+		}
+
+		const int close = c == QLatin1Char('{') ? text.indexOf(QLatin1Char('}'), i) : -1;
+		const QString name = close > i ? text.mid(i + 1, close - i - 1).trimmed() : QString();
+		const auto found =
+			name.isEmpty() || name.startsWith(kIconScheme)
+				? variables.end()
+				: std::find_if(variables.begin(), variables.end(), [&](const Variable &variable) {
+					  return variable.name.compare(name, Qt::CaseInsensitive) == 0;
+				  });
+		if (found != variables.end()) {
+			out += asMarkup ? escapeMarkup(found->value) : found->value;
+			i = close;
+		} else {
+			out += c;
+		}
+	}
+	return out;
+}
+
+RichText parseMarkup(const QString &markup)
+{
+	/* A toggle (italic 0, bold 1) or an icon (2), and where in the text it falls. */
+	struct Mark {
+		int at;
+		int kind;
+		QString icon;
+	};
+	RichText out;
+	QVector<Mark> marks;
+	bool open[2] = {false, false};
+	const int size = markup.size();
+	out.text.reserve(size);
+
+	for (int i = 0; i < size; ++i) {
+		const QChar c = markup.at(i);
+
+		if (c == QLatin1Char('\\') && i + 1 < size && escapable(markup.at(i + 1))) {
+			out.text += markup.at(++i);
+			continue;
+		}
+
+		const int close = c == QLatin1Char('{') ? markup.indexOf(QLatin1Char('}'), i) : -1;
+		const QString name = close > i ? markup.mid(i + 1, close - i - 1).trimmed() : QString();
+		if (name.startsWith(kIconScheme) && name.size() > kIconScheme.size()) {
+			marks.append({static_cast<int>(out.text.size()), 2, name.mid(kIconScheme.size())});
+			out.text += QChar(QChar::ObjectReplacementCharacter);
+			i = close;
+			continue;
+		}
+
+		if (c == QLatin1Char('*')) {
+			const int bold = i + 1 < size && markup.at(i + 1) == c ? 1 : 0;
+			const int length = bold + 1;
+			const bool fits = open[bold] ? (i > 0 && !markup.at(i - 1).isSpace())
+						     : (i + length < size && !markup.at(i + length).isSpace());
+			if (fits) {
+				marks.append({static_cast<int>(out.text.size()), bold, {}});
+				open[bold] = !open[bold];
+				i += bold;
+				continue;
+			}
+		}
+
+		out.text += c;
+	}
+
+	/* A toggle never closed was never markup: its stars go back as they were typed. */
+	for (int kind = 0; kind < 2; ++kind) {
+		if (!open[kind])
+			continue;
+		const auto last =
+			std::find_if(marks.rbegin(), marks.rend(), [&](const Mark &mark) { return mark.kind == kind; });
+		out.text.insert(last->at, QString(kind + 1, QLatin1Char('*')));
+		for (auto later = last.base(); later != marks.end(); ++later)
+			later->at += kind + 1;
+		marks.erase(std::next(last).base());
+	}
+
+	bool on[2] = {false, false};
+	int from = 0;
+	const auto closeRun = [&](int to) {
+		if ((on[0] || on[1]) && to > from)
+			out.runs.append({from, to - from, on[1], on[0], {}});
+		from = to;
+	};
+	for (const Mark &mark : std::as_const(marks)) {
+		closeRun(mark.at);
+		if (mark.kind == 2) {
+			out.runs.append({mark.at, 1, false, false, mark.icon});
+			from = mark.at + 1;
+		} else {
+			on[mark.kind] = !on[mark.kind];
+		}
+	}
+	closeRun(out.text.size());
+	return out;
+}
+
+QString RichText::plain() const
+{
+	QString out = text;
+	for (auto run = runs.rbegin(); run != runs.rend(); ++run) {
+		if (!run->icon.isEmpty())
+			out.remove(run->start, 1);
+	}
+	return out;
+}
+
+QVector<Variable> loadVariables(obs_data_t *settings)
+{
+	QVector<Variable> variables;
+	loadArray(settings, "variables", [&](obs_data_t *item) {
+		const QString name = QString::fromUtf8(obs_data_get_string(item, "name")).trimmed();
+		if (!name.isEmpty())
+			variables.append(Variable{name, QString::fromUtf8(obs_data_get_string(item, "value"))});
+	});
+	return variables;
+}
+
+void saveVariables(obs_data_t *settings, const QVector<Variable> &variables)
+{
+	saveArray(
+		settings, "variables", variables.size(),
+		[](obs_data_t *item, int index, const void *context) {
+			const Variable &variable = static_cast<const QVector<Variable> *>(context)->at(index);
+			obs_data_set_string(item, "name", variable.name.toUtf8().constData());
+			obs_data_set_string(item, "value", variable.value.toUtf8().constData());
+		},
+		&variables);
 }
 
 const char *qrErrorCorrectionId(QrErrorCorrection level)
@@ -424,20 +713,24 @@ int qrCapacityBytes(QrErrorCorrection level)
 
 void visitSections(const QVector<Section> &sections, const std::function<void(const Section &)> &visit)
 {
-	for (const Section &section : sections) {
+	const std::function<void(const Section &)> walk = [&](const Section &section) {
 		visit(section);
 		for (const Section &child : section.children)
-			visit(child);
-	}
+			walk(child);
+	};
+	for (const Section &section : sections)
+		walk(section);
 }
 
 void visitSections(QVector<Section> &sections, const std::function<void(Section &)> &visit)
 {
-	for (Section &section : sections) {
+	const std::function<void(Section &)> walk = [&](Section &section) {
 		visit(section);
 		for (Section &child : section.children)
-			visit(child);
-	}
+			walk(child);
+	};
+	for (Section &section : sections)
+		walk(section);
 }
 
 bool sectionStacksSubtitles(const Section &section)
@@ -446,15 +739,10 @@ bool sectionStacksSubtitles(const Section &section)
 	 * A bridged row is the one shape whose subtitles are a choice rather than a property of the
 	 * type, so it is the one that has to be asked about the section rather than about the type.
 	 */
-	if (section.type == SectionType::Bridged)
+	if (section.type() == SectionType::Bridged)
 		return section.rowSubtitles;
 
-	return sectionUsesSubtitles(section.type);
-}
-
-bool sectionUsesSecondaryText(SectionType type)
-{
-	return type == SectionType::Bridged || sectionUsesSubtitles(type);
+	return section.shape.usesSubtitles();
 }
 
 QVector<BackgroundSlot> backgroundSlotsFor(SectionType type)
@@ -471,8 +759,13 @@ QVector<BackgroundSlot> backgroundSlotsFor(SectionType type)
 	 * are whole sections, each carrying every slot below in its own right. Offering them here
 	 * would be a second panel for each of them with no rule for which won.
 	 */
-	if (type == SectionType::StickyBlock)
+	if (sectionHoldsSections(type))
 		return used;
+
+	/* A table's rows stripe as a list's do, and its header row is its title. */
+	if (type == SectionType::Table)
+		return used +
+		       QVector<BackgroundSlot>{BackgroundSlot::Entry, BackgroundSlot::EntryAlt, BackgroundSlot::Title};
 
 	/* An Action section has no height, so there is nothing for any panel to be the size of. */
 	if (type == SectionType::Action || type == SectionType::PageBreak)
@@ -513,129 +806,6 @@ QVector<BackgroundSlot> backgroundSlotsFor(SectionType type)
 		used.append(BackgroundSlot::Bridge);
 
 	return used;
-}
-
-SectionTypeSwitches decomposeSectionType(SectionType type)
-{
-	SectionTypeSwitches switches;
-
-	switch (type) {
-	case SectionType::Title:
-	case SectionType::TitleWithSubtitle:
-	case SectionType::TitleWithLogo:
-	case SectionType::TitleWithSubtitleAndLogo:
-	case SectionType::LogoTitle:
-		switches.base = SectionType::Title;
-		break;
-
-	case SectionType::Header:
-	case SectionType::HeaderWithSubtitle:
-	case SectionType::HeaderWithLogo:
-	case SectionType::HeaderWithSubtitleAndLogo:
-	case SectionType::LogoHeader:
-		switches.base = SectionType::Header;
-		break;
-
-	case SectionType::TextList:
-	case SectionType::TitleSubtitleList:
-	case SectionType::LogoList:
-	case SectionType::MultiTextList:
-	case SectionType::MultiTitleSubtitleList:
-	case SectionType::MultiLogoList:
-	case SectionType::StackedList:
-	case SectionType::MultiStackedList:
-	case SectionType::CardList:
-	case SectionType::MultiCardList:
-	case SectionType::IconList:
-	case SectionType::MultiIconList:
-		switches.base = SectionType::TextList;
-		break;
-
-	default:
-		/* Every other type is its own base and carries no switches at all. */
-		switches.base = type;
-		return switches;
-	}
-
-	if (switches.base == SectionType::TextList) {
-		switch (type) {
-		case SectionType::TitleSubtitleList:
-		case SectionType::MultiTitleSubtitleList:
-			switches.content = SectionListContent::Pairs;
-			break;
-		case SectionType::LogoList:
-		case SectionType::MultiLogoList:
-			switches.content = SectionListContent::Logos;
-			break;
-		case SectionType::StackedList:
-		case SectionType::MultiStackedList:
-			switches.content = SectionListContent::Stacks;
-			break;
-		case SectionType::CardList:
-		case SectionType::MultiCardList:
-			switches.content = SectionListContent::Cards;
-			break;
-		case SectionType::IconList:
-		case SectionType::MultiIconList:
-			switches.content = SectionListContent::Icons;
-			break;
-		default:
-			switches.content = SectionListContent::Text;
-			break;
-		}
-
-		switches.multiColumn = sectionUsesColumns(type);
-		return switches;
-	}
-
-	/*
-	 * A heading is either a logo or words, so "logo only" is the absence of text rather than a
-	 * flag of its own -- which is what keeps the two switches from ever both being on.
-	 */
-	switches.logoOnly = sectionUsesLogos(type) && !sectionUsesText(type);
-	switches.logo = sectionUsesLogos(type) && sectionUsesText(type);
-	switches.subtitle = sectionUsesSubtitles(type);
-
-	return switches;
-}
-
-SectionType composeSectionType(const SectionTypeSwitches &switches)
-{
-	const bool title = switches.base == SectionType::Title;
-
-	if (title || switches.base == SectionType::Header) {
-		if (switches.logoOnly)
-			return title ? SectionType::LogoTitle : SectionType::LogoHeader;
-		if (switches.subtitle && switches.logo)
-			return title ? SectionType::TitleWithSubtitleAndLogo : SectionType::HeaderWithSubtitleAndLogo;
-		if (switches.subtitle)
-			return title ? SectionType::TitleWithSubtitle : SectionType::HeaderWithSubtitle;
-		if (switches.logo)
-			return title ? SectionType::TitleWithLogo : SectionType::HeaderWithLogo;
-
-		return title ? SectionType::Title : SectionType::Header;
-	}
-
-	if (switches.base == SectionType::TextList) {
-		switch (switches.content) {
-		case SectionListContent::Pairs:
-			return switches.multiColumn ? SectionType::MultiTitleSubtitleList
-						    : SectionType::TitleSubtitleList;
-		case SectionListContent::Logos:
-			return switches.multiColumn ? SectionType::MultiLogoList : SectionType::LogoList;
-		case SectionListContent::Stacks:
-			return switches.multiColumn ? SectionType::MultiStackedList : SectionType::StackedList;
-		case SectionListContent::Cards:
-			return switches.multiColumn ? SectionType::MultiCardList : SectionType::CardList;
-		case SectionListContent::Icons:
-			return switches.multiColumn ? SectionType::MultiIconList : SectionType::IconList;
-		case SectionListContent::Text:
-		default:
-			return switches.multiColumn ? SectionType::MultiTextList : SectionType::TextList;
-		}
-	}
-
-	return switches.base;
 }
 
 const char *playbackModeId(PlaybackMode mode)
@@ -978,6 +1148,9 @@ void TextStyle::save(obs_data_t *data) const
 	obs_data_set_int(data, "color", static_cast<long long>(color.rgba()));
 	obs_data_set_string(data, "align", hAlignId(align));
 	obs_data_set_double(data, "line_spacing", lineSpacing);
+	obs_data_set_double(data, "letter_spacing", letterSpacing);
+	obs_data_set_string(data, "text_case", textCaseId(textCase));
+	obs_data_set_bool(data, "shrink_to_fit", shrinkToFit);
 	obs_data_set_string(data, "fill", textFillId(fill));
 
 	OBSDataAutoRelease gradientData = obs_data_create();
@@ -1026,6 +1199,11 @@ void TextStyle::load(obs_data_t *data)
 	lineSpacing = obs_data_get_double(data, "line_spacing");
 	if (lineSpacing <= 0.0)
 		lineSpacing = 1.0;
+
+	/* Absent before typography options existed, and absent reads as none of them. */
+	letterSpacing = std::clamp(obs_data_get_double(data, "letter_spacing"), -64.0, 512.0);
+	textCase = textCaseFromId(obs_data_get_string(data, "text_case"));
+	shrinkToFit = obs_data_get_bool(data, "shrink_to_fit");
 
 	/* Absent in documents written before fills existed, which were all solid color. */
 	fill = textFillFromId(obs_data_get_string(data, "fill"), TextFill::Solid);
@@ -1140,10 +1318,34 @@ void Entry::save(obs_data_t *data) const
 	obs_data_set_string(data, "subtitle", subtitle.toUtf8().constData());
 	obs_data_set_string(data, "secondary_subtitle", secondarySubtitle.toUtf8().constData());
 	obs_data_set_int(data, "indent", indent);
+	saveStrings(data, "extra", extra);
 
 	OBSDataAutoRelease logoData = obs_data_create();
 	logo.save(logoData);
 	obs_data_set_obj(data, "logo", logoData);
+}
+
+const QString &Entry::cell(int column) const
+{
+	static const QString none;
+	const QString *const texts[] = {&text, &secondaryText, &subtitle, &secondarySubtitle};
+	if (column >= 0 && column < kStackLines)
+		return *texts[column];
+	return column >= 0 && column - kStackLines < extra.size() ? extra.at(column - kStackLines) : none;
+}
+
+void Entry::setCell(int column, const QString &value)
+{
+	QString *const texts[] = {&text, &secondaryText, &subtitle, &secondarySubtitle};
+	if (column < 0 || column >= kMaxTableColumns)
+		return;
+	if (column < kStackLines) {
+		*texts[column] = value;
+		return;
+	}
+	while (extra.size() <= column - kStackLines)
+		extra.append(QString());
+	extra[column - kStackLines] = value;
 }
 
 void Entry::load(obs_data_t *data)
@@ -1156,6 +1358,7 @@ void Entry::load(obs_data_t *data)
 	secondarySubtitle = QString::fromUtf8(obs_data_get_string(data, "secondary_subtitle"));
 	/* Absent from anything written before entries could be tabbed, which read as flush. */
 	indent = static_cast<int>(obs_data_get_int(data, "indent"));
+	extra = loadStrings(data, "extra").mid(0, kMaxTableColumns - kStackLines);
 
 	OBSDataAutoRelease logoData = obs_data_get_obj(data, "logo");
 	if (logoData)
@@ -1214,365 +1417,298 @@ void Section::clearBackground(BackgroundSlot slot)
 	}
 }
 
+namespace {
+
+bool is(const Section &section, SectionKind kind)
+{
+	return section.shape.kind == kind;
+}
+
+/* A heading with a logo beside its text, which is what the logo's side, gap and placement are about. */
+bool logoBeside(const Section &section)
+{
+	return section.shape.isHeading() && section.shape.logo == SectionLogo::Beside;
+}
+
+/* A leader is drawn by a bridged list, and by a heading whose logo is bridged across to it. */
+bool usesBridge(const Section &section)
+{
+	return is(section, SectionKind::Bridged) ||
+	       (logoBeside(section) && section.logoPlacement == LogoPlacement::Bridged);
+}
+
+/* An empty leader has nothing to repeat or stretch, whatever its fill is set to. */
+BridgeFill bridgeFillOf(const Section &section)
+{
+	return bridgeTypeIsEmpty(section.bridgeType) ? BridgeFill::Fixed : section.bridgeFill;
+}
+
+/* Everything but a sticky block and a marker has a box of its own to be sized and placed. */
+bool placeable(const Section &section)
+{
+	return !is(section, SectionKind::Sticky) && !section.shape.isMarker();
+}
+
+} // namespace
+
+/*
+ * Every plain setting, with the sections that have a use for it. Adding one is a line here, a
+ * member on Section, and -- for a row in the editor -- a widget bound to its key.
+ */
+const QVector<Field<Section>> &sectionFields()
+{
+	using S = Section;
+	constexpr double kAny = 1e9;
+	constexpr int kMany = 1 << 30;
+	static const QVector<Field<S>> fields = {
+		value("label", &S::label),
+		value("text", &S::text),
+		value("secondary_text", &S::secondaryText),
+		value("visible", &S::visible),
+		object("logo", &S::logo),
+		choice("logo_side", &S::logoSide, logoSideId, logoSideFromId, 2).when([](const S &s) {
+			return logoBeside(s) || s.shape.usesIcons();
+		}),
+		choice("logo_placement", &S::logoPlacement, logoPlacementId, logoPlacementFromId, 3)
+			.when([](const S &s) { return logoBeside(s); }),
+		value("logo_gap", &S::logoGap).when([](const S &s) {
+			return logoBeside(s) || s.shape.usesCards() || s.shape.usesIcons() ||
+			       is(s, SectionKind::QrCode);
+		}),
+
+		choice("bridge_type", &S::bridgeType, bridgeTypeId, bridgeTypeFromId).when([](const S &s) {
+			return usesBridge(s);
+		}),
+		value("bridge", &S::bridge).when([](const S &s) {
+			return usesBridge(s) && !bridgeTypeUsesArt(s.bridgeType) && !bridgeTypeIsEmpty(s.bridgeType);
+		}),
+		value("bridge_svg", &S::bridgeSvg).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesFile(s.bridgeType);
+		}),
+		value("bridge_thickness", &S::bridgeThickness).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesArt(s.bridgeType);
+		}),
+		value("bridge_offset", &S::bridgeOffset).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesArt(s.bridgeType);
+		}),
+		value("bridge_gap", &S::bridgeGap, 0.0, kAny).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesArt(s.bridgeType);
+		}),
+		value("bridge_min_gap", &S::bridgeMinGap, 0.0, kAny).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && bridgeTypeIsEmpty(s.bridgeType);
+		}),
+		value("bridge_tint", &S::bridgeTint).when([](const S &s) {
+			return usesBridge(s) && bridgeTypeUsesFile(s.bridgeType);
+		}),
+		choice("bridge_fill", &S::bridgeFill, bridgeFillId, bridgeFillFromId, 3).when([](const S &s) {
+			return usesBridge(s) && !bridgeTypeIsEmpty(s.bridgeType);
+		}),
+		choice("bridge_sizing", &S::bridgeSizing, bridgeSizingId, bridgeSizingFromId, 2).when([](const S &s) {
+			return is(s, SectionKind::Bridged);
+		}),
+		value("bridge_split", &S::bridgeSplit, 0.0, 1.0).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && s.bridgeSizing == BridgeSizing::Split;
+		}),
+		choice("bridge_row_align", &S::bridgeRowAlign, hAlignId, hAlignFromId, 3).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && s.bridgeSizing == BridgeSizing::Natural &&
+			       bridgeFillOf(s) == BridgeFill::Fixed;
+		}),
+		value("bridge_span_empty", &S::bridgeSpanEmpty).when([](const S &s) {
+			return is(s, SectionKind::Bridged) && bridgeFillOf(s) != BridgeFill::Fixed;
+		}),
+		value("row_subtitles", &S::rowSubtitles).when([](const S &s) { return is(s, SectionKind::Bridged); }),
+
+		value("table_header", &S::tableHeader).when([](const S &s) { return is(s, SectionKind::Table); }),
+		choice("entry_sort", &S::entrySort, entrySortId, entrySortFromId, 3).when([](const S &s) {
+			return s.shape.usesEntries();
+		}),
+		choice("entry_sort_key", &S::entrySortKey, entrySortKeyId, entrySortKeyFromId, 3).when([](const S &s) {
+			return s.shape.usesEntries() && s.entrySort != EntrySort::None;
+		}),
+		value("dedupe_entries", &S::dedupeEntries).when([](const S &s) { return s.shape.usesEntries(); }),
+		value("balance_columns", &S::balanceColumns).when([](const S &s) { return s.shape.usesColumns(); }),
+		object("binding", &S::binding),
+		choice("cell_align", &S::cellAlign, stickyAnchorId, stickyAnchorFromId, 3).when([](const S &s) {
+			return is(s, SectionKind::Row);
+		}),
+		choice("condition", &S::condition, sectionConditionId, sectionConditionFromId, 4).when([](const S &s) {
+			return !s.shape.isMarker();
+		}),
+		value("condition_variable", &S::conditionVariable).when([](const S &s) {
+			return s.condition == SectionCondition::VariableSet ||
+			       s.condition == SectionCondition::VariableEmpty;
+		}),
+
+		value("columns", &S::columns, 1, kMany).when([](const S &s) { return s.shape.isList(); }),
+		value("column_gap", &S::columnGap).when([](const S &s) {
+			return s.shape.usesColumns() || is(s, SectionKind::Table) || is(s, SectionKind::Row);
+		}),
+		value("entry_gap", &S::entryGap, 0, kMany).when([](const S &s) { return s.shape.usesEntries(); }),
+		value("subtitle_gap", &S::subtitleGap, 0, kMany).when([](const S &s) {
+			return sectionStacksSubtitles(s);
+		}),
+		value("subtitle_first", &S::subtitleFirst),
+		value("fill_across", &S::fillAcross).when([](const S &s) { return s.shape.usesColumns(); }),
+		value("padding_top", &S::paddingTop),
+		value("padding_bottom", &S::paddingBottom),
+		value("margin_x", &S::marginX),
+		value("content_offset_x", &S::contentOffsetX),
+		value("indent_step", &S::indentStep).when([](const S &s) { return s.shape.usesEntries(); }),
+		value("section_width", &S::sectionWidth, 0.0, 1.0).when([](const S &s) { return placeable(s); }),
+		choice("section_align", &S::sectionAlign, hAlignId, hAlignFromId, 3).when([](const S &s) {
+			return placeable(s);
+		}),
+		value("spacer_height", &S::spacerHeight, 0, kMany).when([](const S &s) {
+			return is(s, SectionKind::Spacer);
+		}),
+		value("paragraph_gap", &S::paragraphGap, 0, 4096).when([](const S &s) {
+			return is(s, SectionKind::Paragraph);
+		}),
+		value("justify_text", &S::justifyText).when([](const S &s) { return is(s, SectionKind::Paragraph); }),
+
+		value("qr_text", &S::qrText).when([](const S &s) { return is(s, SectionKind::QrCode); }),
+		value("qr_size", &S::qrSize, 21, 8192).when([](const S &s) { return is(s, SectionKind::QrCode); }),
+		value("qr_quiet_zone", &S::qrQuietZone, 0, 16).when([](const S &s) {
+			return is(s, SectionKind::QrCode);
+		}),
+		choice("qr_error_correction", &S::qrErrorCorrection, qrErrorCorrectionId, qrErrorCorrectionFromId, 4)
+			.when([](const S &s) { return is(s, SectionKind::QrCode); }),
+		value("qr_foreground", &S::qrForeground),
+		value("qr_background", &S::qrBackground).when([](const S &s) { return is(s, SectionKind::QrCode); }),
+		object("qr_design", &S::qrDesign),
+		value("icon_scale", &S::iconScale, 0.1, 10.0).when([](const S &s) { return s.shape.usesIcons(); }),
+
+		choice("sticky_entrance", &S::stickyEntrance, stickyEntranceId, stickyEntranceFromId, 2)
+			.when([](const S &s) { return is(s, SectionKind::Sticky); }),
+		value("sticky_fade_in", &S::stickyFadeIn, 0.0, kAny).when([](const S &s) {
+			return is(s, SectionKind::Sticky) && stickyEntranceWaitsForRoll(s.stickyEntrance);
+		}),
+		choice("sticky_anchor", &S::stickyAnchor, stickyAnchorId, stickyAnchorFromId, 3).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		value("sticky_canvas_position", &S::stickyCanvasPosition, 0.0, 1.0).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		value("sticky_offset", &S::stickyOffset).when([](const S &s) { return is(s, SectionKind::Sticky); }),
+		value("sticky_hold", &S::stickyHold, 0.0, kAny).when([](const S &s) {
+			return is(s, SectionKind::Sticky) && !s.stickyHoldForever;
+		}),
+		value("sticky_hold_forever", &S::stickyHoldForever).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		choice("sticky_release", &S::stickyRelease, stickyReleaseId, stickyReleaseFromId).when([](const S &s) {
+			return is(s, SectionKind::Sticky);
+		}),
+		value("action_line", &S::actionLine, 0.0, 1.0).when([](const S &s) {
+			return is(s, SectionKind::Action);
+		}),
+
+		value("use_secondary_style", &S::useSecondaryStyle),
+		value("use_bridge_style", &S::useBridgeStyle),
+		value("style_preset", &S::stylePresetName),
+		value("secondary_style_preset", &S::secondaryStylePresetName),
+		value("bridge_style_preset", &S::bridgeStylePresetName),
+		value("row_subtitle_style_preset", &S::rowSubtitleStylePresetName),
+		value("row_secondary_subtitle_style_preset", &S::rowSecondarySubtitleStylePresetName),
+		object("style", &S::style),
+	};
+	return fields;
+}
+
+namespace {
+
+/* A list of things that save themselves, one object each. Nothing is written for an empty one. */
+template<typename List> void saveList(obs_data_t *data, const char *key, const List &list)
+{
+	if (list.empty())
+		return;
+	OBSDataArrayAutoRelease array = obs_data_array_create();
+	for (const auto &item : list) {
+		OBSDataAutoRelease entry = obs_data_create();
+		item.save(entry);
+		obs_data_array_push_back(array, entry);
+	}
+	obs_data_set_array(data, key, array);
+}
+
+void saveObject(obs_data_t *data, const char *key, const TextStyle &style)
+{
+	OBSDataAutoRelease inner = obs_data_create();
+	style.save(inner);
+	obs_data_set_obj(data, key, inner);
+}
+
+/* A style that was saved, or the one a roll from before it existed would have drawn with. */
+TextStyle loadStyle(obs_data_t *data, const char *key, const TextStyle &otherwise)
+{
+	OBSDataAutoRelease inner = obs_data_get_obj(data, key);
+	TextStyle style = otherwise;
+	if (inner)
+		style.load(inner);
+	return style;
+}
+
+} // namespace
+
 void Section::save(obs_data_t *data) const
 {
-	obs_data_set_string(data, "type", sectionTypeId(type));
-	obs_data_set_string(data, "label", label.toUtf8().constData());
-	obs_data_set_string(data, "text", text.toUtf8().constData());
-	obs_data_set_string(data, "secondary_text", secondaryText.toUtf8().constData());
-	obs_data_set_string(data, "logo_side", logoSideId(logoSide));
-	obs_data_set_string(data, "logo_placement", logoPlacementId(logoPlacement));
-	obs_data_set_int(data, "logo_gap", logoGap);
-	obs_data_set_string(data, "bridge_type", bridgeTypeId(bridgeType));
-	obs_data_set_string(data, "bridge", bridge.toUtf8().constData());
-	obs_data_set_string(data, "bridge_svg", bridgeSvg.toUtf8().constData());
-	obs_data_set_double(data, "bridge_thickness", bridgeThickness);
-	obs_data_set_double(data, "bridge_offset", bridgeOffset);
-	obs_data_set_double(data, "bridge_gap", bridgeGap);
-	obs_data_set_double(data, "bridge_min_gap", bridgeMinGap);
-	obs_data_set_bool(data, "bridge_tint", bridgeTint);
-	obs_data_set_string(data, "bridge_fill", bridgeFillId(bridgeFill));
-	obs_data_set_string(data, "bridge_sizing", bridgeSizingId(bridgeSizing));
-	obs_data_set_double(data, "bridge_split", bridgeSplit);
-	obs_data_set_string(data, "bridge_row_align", hAlignId(bridgeRowAlign));
-	obs_data_set_bool(data, "bridge_span_empty", bridgeSpanEmpty);
-	obs_data_set_bool(data, "row_subtitles", rowSubtitles);
-	/*
-	 * Under one object of its own, which is how an older reader tells a divider in the new shape
-	 * from one written with the fixed slots: see Divider::fromLegacy.
-	 */
+	obs_data_set_string(data, "type", sectionTypeId(type()));
+	saveFields(sectionFields(), *this, data);
+
+	saveObject(data, "secondary_style", secondaryStyle);
+	saveObject(data, "bridge_style", bridgeStyle);
+	saveObject(data, "row_subtitle_style", rowSubtitleStyle);
+	saveObject(data, "row_secondary_subtitle_style", rowSecondarySubtitleStyle);
 	{
 		OBSDataAutoRelease dividerData = obs_data_create();
 		divider.save(dividerData);
 		obs_data_set_obj(data, "divider", dividerData);
 	}
-	obs_data_set_int(data, "columns", columns);
-	obs_data_set_int(data, "column_gap", columnGap);
-	obs_data_set_int(data, "entry_gap", entryGap);
-	obs_data_set_int(data, "subtitle_gap", subtitleGap);
-	obs_data_set_bool(data, "subtitle_first", subtitleFirst);
-	obs_data_set_bool(data, "fill_across", fillAcross);
-	obs_data_set_int(data, "padding_top", paddingTop);
-	obs_data_set_int(data, "padding_bottom", paddingBottom);
-	obs_data_set_int(data, "margin_x", marginX);
-	obs_data_set_int(data, "content_offset_x", contentOffsetX);
-	obs_data_set_int(data, "indent_step", indentStep);
-	obs_data_set_double(data, "section_width", sectionWidth);
-	obs_data_set_string(data, "section_align", hAlignId(sectionAlign));
-	obs_data_set_int(data, "spacer_height", spacerHeight);
-	obs_data_set_int(data, "paragraph_gap", paragraphGap);
-	obs_data_set_bool(data, "justify_text", justifyText);
-	obs_data_set_string(data, "qr_text", qrText.toUtf8().constData());
-	obs_data_set_int(data, "qr_size", qrSize);
-	obs_data_set_int(data, "qr_quiet_zone", qrQuietZone);
-	obs_data_set_string(data, "qr_error_correction", qrErrorCorrectionId(qrErrorCorrection));
-	obs_data_set_int(data, "qr_foreground", static_cast<long long>(qrForeground.rgba()));
-	obs_data_set_int(data, "qr_background", static_cast<long long>(qrBackground.rgba()));
-	obs_data_set_double(data, "icon_scale", iconScale);
-	{
-		OBSDataAutoRelease designData = obs_data_create();
-		qrDesign.save(designData);
-		obs_data_set_obj(data, "qr_design", designData);
+
+	if (!tableColumns.isEmpty()) {
+		OBSDataArrayAutoRelease array = obs_data_array_create();
+		for (const TableColumn &column : tableColumns) {
+			OBSDataAutoRelease item = obs_data_create();
+			obs_data_set_string(item, "header", column.header.toUtf8().constData());
+			obs_data_set_string(item, "align", hAlignId(column.align));
+			obs_data_set_double(item, "weight", column.weight);
+			obs_data_array_push_back(array, item);
+		}
+		obs_data_set_array(data, "table_columns", array);
 	}
-	obs_data_set_string(data, "sticky_entrance", stickyEntranceId(stickyEntrance));
-	obs_data_set_double(data, "sticky_fade_in", stickyFadeIn);
-	obs_data_set_string(data, "sticky_anchor", stickyAnchorId(stickyAnchor));
-	obs_data_set_double(data, "sticky_canvas_position", stickyCanvasPosition);
-	obs_data_set_double(data, "sticky_offset", stickyOffset);
-	obs_data_set_double(data, "sticky_hold", stickyHold);
-	obs_data_set_bool(data, "sticky_hold_forever", stickyHoldForever);
-	obs_data_set_string(data, "sticky_release", stickyReleaseId(stickyRelease));
-	obs_data_set_double(data, "action_line", actionLine);
-	/* Written only when there are any, for the same reason a block's children are. */
 	if (!actions.isEmpty()) {
-		saveArray(
-			data, "actions", actions.size(),
-			[](obs_data_t *item, int index, const void *context) {
-				static_cast<const QVector<EndingActionConfig> *>(context)->at(index).save(item, "");
-			},
-			&actions);
-	}
-	obs_data_set_bool(data, "visible", visible);
-	obs_data_set_bool(data, "use_secondary_style", useSecondaryStyle);
-	obs_data_set_bool(data, "use_bridge_style", useBridgeStyle);
-	obs_data_set_string(data, "style_preset", stylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "secondary_style_preset", secondaryStylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "bridge_style_preset", bridgeStylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "row_subtitle_style_preset", rowSubtitleStylePresetName.toUtf8().constData());
-	obs_data_set_string(data, "row_secondary_subtitle_style_preset",
-			    rowSecondarySubtitleStylePresetName.toUtf8().constData());
-
-	OBSDataAutoRelease logoData = obs_data_create();
-	logo.save(logoData);
-	obs_data_set_obj(data, "logo", logoData);
-
-	OBSDataAutoRelease styleData = obs_data_create();
-	style.save(styleData);
-	obs_data_set_obj(data, "style", styleData);
-
-	OBSDataAutoRelease secondaryData = obs_data_create();
-	secondaryStyle.save(secondaryData);
-	obs_data_set_obj(data, "secondary_style", secondaryData);
-
-	OBSDataAutoRelease bridgeStyleData = obs_data_create();
-	bridgeStyle.save(bridgeStyleData);
-	obs_data_set_obj(data, "bridge_style", bridgeStyleData);
-
-	OBSDataAutoRelease rowSubtitleStyleData = obs_data_create();
-	rowSubtitleStyle.save(rowSubtitleStyleData);
-	obs_data_set_obj(data, "row_subtitle_style", rowSubtitleStyleData);
-
-	OBSDataAutoRelease rowSecondarySubtitleStyleData = obs_data_create();
-	rowSecondarySubtitleStyle.save(rowSecondarySubtitleStyleData);
-	obs_data_set_obj(data, "row_secondary_subtitle_style", rowSecondarySubtitleStyleData);
-
-	saveArray(
-		data, "entries", entries.size(),
-		[](obs_data_t *item, int index, const void *context) {
-			static_cast<const QVector<Entry> *>(context)->at(index).save(item);
-		},
-		&entries);
-
-	/*
-	 * Written only when there are any, for the same reason the children are: a section with no
-	 * panels is every section in every roll written before panels existed, and an empty array
-	 * apiece would grow every one of those scene collections for nothing.
-	 */
-	if (!backgrounds.isEmpty()) {
-		saveArray(
-			data, "backgrounds", backgrounds.size(),
-			[](obs_data_t *item, int index, const void *context) {
-				static_cast<const QVector<SectionBackground> *>(context)->at(index).save(item);
-			},
-			&backgrounds);
+		OBSDataArrayAutoRelease array = obs_data_array_create();
+		for (const EndingActionConfig &action : actions) {
+			OBSDataAutoRelease item = obs_data_create();
+			action.save(item, "");
+			obs_data_array_push_back(array, item);
+		}
+		obs_data_set_array(data, "actions", array);
 	}
 
-	/*
-	 * A sticky block's children are sections, saved by the very same call that saved this one.
-	 * Only one level deep can ever be written, because only one level can ever be held.
-	 *
-	 * Written only when there are any: every other section in every document would otherwise
-	 * carry an empty array it has no use for, in settings that are rewritten on every save and
-	 * read back on every load.
-	 */
-	if (!children.empty()) {
-		saveArray(
-			data, "children", static_cast<int>(children.size()),
-			[](obs_data_t *item, int index, const void *context) {
-				static_cast<const std::vector<Section> *>(context)
-					->at(static_cast<size_t>(index))
-					.save(item);
-			},
-			&children);
+	/* Always written, empty or not: a list with nothing in it is still the section's list. */
+	OBSDataArrayAutoRelease entryArray = obs_data_array_create();
+	for (const Entry &entry : entries) {
+		OBSDataAutoRelease item = obs_data_create();
+		entry.save(item);
+		obs_data_array_push_back(entryArray, item);
 	}
+	obs_data_set_array(data, "entries", entryArray);
+	saveList(data, "backgrounds", backgrounds);
+	saveList(data, "children", children);
 }
 
 void Section::load(obs_data_t *data)
 {
-	type = sectionTypeFromId(obs_data_get_string(data, "type"), SectionType::Title);
-	label = QString::fromUtf8(obs_data_get_string(data, "label"));
-	text = QString::fromUtf8(obs_data_get_string(data, "text"));
-	/* Absent in every document written before the subtitle headings existed, none of which had a
-	 * second line to carry -- and an empty one draws nothing, so there is no fallback to pick. */
-	secondaryText = QString::fromUtf8(obs_data_get_string(data, "secondary_text"));
-	logoSide = logoSideFromId(obs_data_get_string(data, "logo_side"), LogoSide::Left);
-	/* Documents written before this setting existed were laid out against Edge. */
-	logoPlacement = logoPlacementFromId(obs_data_get_string(data, "logo_placement"), LogoPlacement::Edge);
-	logoGap = static_cast<int>(obs_data_get_int(data, "logo_gap"));
-	/* Documents written before the art types existed carried a string bridge and nothing else. */
-	bridgeType = bridgeTypeFromId(obs_data_get_string(data, "bridge_type"), BridgeType::Text);
-	bridge = QString::fromUtf8(obs_data_get_string(data, "bridge"));
-	bridgeSvg = QString::fromUtf8(obs_data_get_string(data, "bridge_svg"));
-	bridgeOffset = obs_data_get_double(data, "bridge_offset");
-	/*
-	 * 0 is a legitimate gap -- art running right up to the words -- so a missing key has to be
-	 * told apart from a stored zero. Absent, it takes the same default a new section gets, so
-	 * a document that predates the art types is not handed a worse one on switching to it.
-	 */
-	bridgeGap = obs_data_has_user_value(data, "bridge_gap") ? obs_data_get_double(data, "bridge_gap") : 8.0;
-	bridgeGap = std::max(0.0, bridgeGap);
-	/*
-	 * Nor is a zero minimum gap absurd -- two columns set hard against each other is a layout,
-	 * if an unusual one -- so this is read the same careful way, and a document written before
-	 * the empty bridge existed gets the default rather than a gap of nothing.
-	 */
-	bridgeMinGap = obs_data_has_user_value(data, "bridge_min_gap") ? obs_data_get_double(data, "bridge_min_gap")
-								       : 24.0;
-	bridgeMinGap = std::max(0.0, bridgeMinGap);
-	/* A thickness of zero would draw nothing at all, which no document ever means. */
-	bridgeThickness = obs_data_get_double(data, "bridge_thickness");
+	setType(sectionTypeFromId(obs_data_get_string(data, "type"), SectionType::Title));
+	loadFields(sectionFields(), *this, data);
 	if (bridgeThickness <= 0.0)
 		bridgeThickness = 4.0;
-	/* Absent in documents that predate custom art, whose built-in tiles are tinted regardless. */
-	bridgeTint = obs_data_has_user_value(data, "bridge_tint") ? obs_data_get_bool(data, "bridge_tint") : true;
-	bridgeFill = bridgeFillFromId(obs_data_get_string(data, "bridge_fill"), BridgeFill::Fixed);
-	bridgeSizing = bridgeSizingFromId(obs_data_get_string(data, "bridge_sizing"), BridgeSizing::Split);
-	bridgeRowAlign = hAlignFromId(obs_data_get_string(data, "bridge_row_align"), HAlign::Center);
-	bridgeSpanEmpty = obs_data_get_bool(data, "bridge_span_empty");
-	/* Off in every document written before a bridged row could carry subtitles, which is also
-	 * what an entry with nothing in either subtitle draws. */
-	rowSubtitles = obs_data_get_bool(data, "row_subtitles");
 
 	/*
-	 * 0.0 is a legitimate split -- everything to the right of the bridge -- so a missing
-	 * key has to be told apart from a stored zero rather than inferred from the value.
-	 */
-	bridgeSplit = obs_data_has_user_value(data, "bridge_split") ? obs_data_get_double(data, "bridge_split") : 0.5;
-	bridgeSplit = std::clamp(bridgeSplit, 0.0, 1.0);
-
-	columns = static_cast<int>(obs_data_get_int(data, "columns"));
-	columnGap = static_cast<int>(obs_data_get_int(data, "column_gap"));
-	entryGap = static_cast<int>(obs_data_get_int(data, "entry_gap"));
-	/*
-	 * 0 is a legitimate gap -- a subtitle set tight under its title -- so a missing key has to
-	 * be told apart from a stored zero rather than inferred from the value.
-	 */
-	subtitleGap = obs_data_has_user_value(data, "subtitle_gap")
-			      ? static_cast<int>(obs_data_get_int(data, "subtitle_gap"))
-			      : 4;
-	subtitleFirst = obs_data_get_bool(data, "subtitle_first");
-	fillAcross = obs_data_get_bool(data, "fill_across");
-	paddingTop = static_cast<int>(obs_data_get_int(data, "padding_top"));
-	paddingBottom = static_cast<int>(obs_data_get_int(data, "padding_bottom"));
-	marginX = static_cast<int>(obs_data_get_int(data, "margin_x"));
-	/* Absent from anything written before a section could be nudged, which sat where its box put it. */
-	contentOffsetX = static_cast<int>(obs_data_get_int(data, "content_offset_x"));
-	/*
-	 * A step of zero is a tab that tabs nothing, which no stored list means: absent, it is the
-	 * documented default rather than the number an unset key reads as.
-	 */
-	indentStep = obs_data_has_user_value(data, "indent_step")
-			     ? static_cast<int>(obs_data_get_int(data, "indent_step"))
-			     : 24;
-	/*
-	 * Absent in every document written before the section box existed, all of which were laid
-	 * out across the full canvas width. A stored 0 would collapse the section to nothing, so a
-	 * missing key has to be told apart from one rather than inferred from the value.
-	 */
-	sectionWidth = obs_data_has_user_value(data, "section_width") ? obs_data_get_double(data, "section_width")
-								      : 1.0;
-	sectionWidth = std::clamp(sectionWidth, 0.0, 1.0);
-	sectionAlign = hAlignFromId(obs_data_get_string(data, "section_align"), HAlign::Center);
-	spacerHeight = static_cast<int>(obs_data_get_int(data, "spacer_height"));
-	/*
-	 * Every key below is absent from anything written before its type existed, and each is read
-	 * the careful way -- a stored zero told apart from a missing key -- wherever zero means
-	 * something: paragraphs set tight together, a code drawn with no quiet zone at all.
-	 */
-	paragraphGap = obs_data_has_user_value(data, "paragraph_gap")
-			       ? static_cast<int>(obs_data_get_int(data, "paragraph_gap"))
-			       : 16;
-	paragraphGap = std::clamp(paragraphGap, 0, 4096);
-	justifyText = obs_data_get_bool(data, "justify_text");
-	qrText = QString::fromUtf8(obs_data_get_string(data, "qr_text"));
-	qrSize = obs_data_has_user_value(data, "qr_size") ? static_cast<int>(obs_data_get_int(data, "qr_size")) : 240;
-	/* A code the size of nothing draws nothing, and one past the strip's width is a typo. */
-	qrSize = std::clamp(qrSize, 21, 8192);
-	qrQuietZone = obs_data_has_user_value(data, "qr_quiet_zone")
-			      ? static_cast<int>(obs_data_get_int(data, "qr_quiet_zone"))
-			      : 4;
-	qrQuietZone = std::clamp(qrQuietZone, 0, 16);
-	qrErrorCorrection =
-		qrErrorCorrectionFromId(obs_data_get_string(data, "qr_error_correction"), QrErrorCorrection::Medium);
-	qrForeground = obs_data_has_user_value(data, "qr_foreground")
-			       ? QColor::fromRgba(static_cast<QRgb>(obs_data_get_int(data, "qr_foreground")))
-			       : QColor(0, 0, 0);
-	qrBackground = obs_data_has_user_value(data, "qr_background")
-			       ? QColor::fromRgba(static_cast<QRgb>(obs_data_get_int(data, "qr_background")))
-			       : QColor(255, 255, 255);
-	iconScale = obs_data_has_user_value(data, "icon_scale") ? obs_data_get_double(data, "icon_scale") : 1.4;
-	iconScale = std::clamp(iconScale, 0.1, 10.0);
-	/* Absent from a code written before codes could be styled, which drew plain squares. */
-	qrDesign = QrDesign{};
-	{
-		OBSDataAutoRelease designData = obs_data_get_obj(data, "qr_design");
-		if (designData)
-			qrDesign.load(designData);
-	}
-	stickyEntrance = stickyEntranceFromId(obs_data_get_string(data, "sticky_entrance"), StickyEntrance::WithRoll);
-	/* Zero is a cut rather than no answer, so a stored one has to be told apart from a missing key. */
-	stickyFadeIn = obs_data_has_user_value(data, "sticky_fade_in") ? obs_data_get_double(data, "sticky_fade_in")
-								       : 0.75;
-	stickyFadeIn = std::max(0.0, stickyFadeIn);
-	stickyAnchor = stickyAnchorFromId(obs_data_get_string(data, "sticky_anchor"), StickyAnchor::Center);
-	/*
-	 * 0.0 is the top of the canvas and a perfectly ordinary place to pin something, so a missing
-	 * key has to be told apart from a stored zero here as everywhere else.
-	 */
-	stickyCanvasPosition = obs_data_has_user_value(data, "sticky_canvas_position")
-				       ? obs_data_get_double(data, "sticky_canvas_position")
-				       : 0.5;
-	stickyCanvasPosition = std::clamp(stickyCanvasPosition, 0.0, 1.0);
-	stickyOffset = obs_data_get_double(data, "sticky_offset");
-	stickyHold = obs_data_has_user_value(data, "sticky_hold") ? obs_data_get_double(data, "sticky_hold") : 5.0;
-	stickyHold = std::max(0.0, stickyHold);
-	stickyHoldForever = obs_data_get_bool(data, "sticky_hold_forever");
-	stickyRelease = stickyReleaseFromId(obs_data_get_string(data, "sticky_release"), StickyRelease::EndAtHold);
-	actionLine = obs_data_has_user_value(data, "action_line") ? obs_data_get_double(data, "action_line") : 1.0;
-	actionLine = std::clamp(actionLine, 0.0, 1.0);
-	actions.clear();
-	{
-		OBSDataArrayAutoRelease actionArray = obs_data_get_array(data, "actions");
-		const size_t count = actionArray ? obs_data_array_count(actionArray) : 0;
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(actionArray, i);
-			EndingActionConfig action;
-			action.load(item, "");
-			actions.append(action);
-		}
-	}
-	visible = obs_data_get_bool(data, "visible");
-	useSecondaryStyle = obs_data_get_bool(data, "use_secondary_style");
-	/* Absent in every document written before the bridge had ink of its own, all of which took the row's. */
-	useBridgeStyle = obs_data_get_bool(data, "use_bridge_style");
-	stylePresetName = QString::fromUtf8(obs_data_get_string(data, "style_preset"));
-	secondaryStylePresetName = QString::fromUtf8(obs_data_get_string(data, "secondary_style_preset"));
-	bridgeStylePresetName = QString::fromUtf8(obs_data_get_string(data, "bridge_style_preset"));
-	rowSubtitleStylePresetName = QString::fromUtf8(obs_data_get_string(data, "row_subtitle_style_preset"));
-	rowSecondarySubtitleStylePresetName =
-		QString::fromUtf8(obs_data_get_string(data, "row_secondary_subtitle_style_preset"));
-
-	if (columns < 1)
-		columns = 1;
-	if (spacerHeight < 0)
-		spacerHeight = 0;
-	if (entryGap < 0)
-		entryGap = 0;
-	if (subtitleGap < 0)
-		subtitleGap = 0;
-
-	OBSDataAutoRelease logoData = obs_data_get_obj(data, "logo");
-	if (logoData)
-		logo.load(logoData);
-
-	OBSDataAutoRelease styleData = obs_data_get_obj(data, "style");
-	if (styleData)
-		style.load(styleData);
-
-	OBSDataAutoRelease secondaryData = obs_data_get_obj(data, "secondary_style");
-	if (secondaryData)
-		secondaryStyle.load(secondaryData);
-	else
-		secondaryStyle = style;
-
-	/*
-	 * Seeded from the row's own style when absent, so switching the override on starts from the
-	 * leader as it is drawn now and the first edit is the one the user meant to make. Only the
-	 * ink of it is ever read (see Document::effectiveBridgeStyle); the font it carries along is
-	 * what keeps a preset saved from this editor a whole style rather than a half of one.
-	 */
-	OBSDataAutoRelease bridgeStyleData = obs_data_get_obj(data, "bridge_style");
-	if (bridgeStyleData)
-		bridgeStyle.load(bridgeStyleData);
-	else
-		bridgeStyle = style;
-
-	/*
-	 * A subtitle style absent from the document is seeded the way a new section's is: the line
-	 * it sits under, a size down. Falling back to the line's own style outright would draw a
-	 * subtitle indistinguishable from the text above it, which is the one thing a subtitle must
-	 * not be -- and a document that predates these has no opinion to preserve, since it carried
-	 * no subtitles for them to be wrong about.
+	 * A style that was never saved is seeded from the one it would have been drawn in before it
+	 * existed: the second style and the bridge's from the first, and a row's subtitles from the
+	 * line they sit under, smaller and lighter.
 	 */
 	const auto seedSubtitleStyle = [](const TextStyle &from) {
 		TextStyle seeded = from;
@@ -1580,37 +1716,11 @@ void Section::load(obs_data_t *data)
 		seeded.bold = false;
 		return seeded;
 	};
-
-	OBSDataAutoRelease rowSubtitleStyleData = obs_data_get_obj(data, "row_subtitle_style");
-	if (rowSubtitleStyleData)
-		rowSubtitleStyle.load(rowSubtitleStyleData);
-	else
-		rowSubtitleStyle = seedSubtitleStyle(style);
-
-	OBSDataAutoRelease rowSecondarySubtitleStyleData = obs_data_get_obj(data, "row_secondary_subtitle_style");
-	if (rowSecondarySubtitleStyleData)
-		rowSecondarySubtitleStyle.load(rowSecondarySubtitleStyleData);
-	else
-		rowSecondarySubtitleStyle = seedSubtitleStyle(useSecondaryStyle ? secondaryStyle : style);
-
-	entries.clear();
-	OBSDataArrayAutoRelease array = obs_data_get_array(data, "entries");
-	if (array) {
-		const size_t count = obs_data_array_count(array);
-		entries.reserve(static_cast<int>(count));
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(array, i);
-			Entry entry;
-			entry.load(item);
-			entries.append(entry);
-		}
-	}
-
-	/*
-	 * A divider in the shape it is written in now, or -- for every document from before lanes --
-	 * the divider its fixed slots describe, built once here so nothing past the loader ever sees
-	 * the old shape.
-	 */
+	secondaryStyle = loadStyle(data, "secondary_style", style);
+	bridgeStyle = loadStyle(data, "bridge_style", style);
+	rowSubtitleStyle = loadStyle(data, "row_subtitle_style", seedSubtitleStyle(style));
+	rowSecondarySubtitleStyle = loadStyle(data, "row_secondary_subtitle_style",
+					      seedSubtitleStyle(useSecondaryStyle ? secondaryStyle : style));
 	{
 		OBSDataAutoRelease dividerData = obs_data_get_obj(data, "divider");
 		if (dividerData)
@@ -1619,57 +1729,40 @@ void Section::load(obs_data_t *data)
 			divider = Divider::fromLegacy(data);
 	}
 
+	tableColumns.clear();
+	loadArray(data, "table_columns", [&](obs_data_t *item) {
+		if (tableColumns.size() < kMaxTableColumns)
+			tableColumns.append(TableColumn{QString::fromUtf8(obs_data_get_string(item, "header")),
+							hAlignFromId(obs_data_get_string(item, "align"), HAlign::Left),
+							std::clamp(obs_data_get_double(item, "weight"), 0.05, 100.0)});
+	});
+	actions.clear();
+	loadArray(data, "actions", [&](obs_data_t *item) { actions.emplace_back().load(item, ""); });
+	entries.clear();
+	loadArray(data, "entries", [&](obs_data_t *item) { entries.emplace_back().load(item); });
+
 	backgrounds.clear();
-	OBSDataArrayAutoRelease backgroundArray = obs_data_get_array(data, "backgrounds");
-	if (backgroundArray) {
-		const size_t count = obs_data_array_count(backgroundArray);
-		backgrounds.reserve(static_cast<int>(count));
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(backgroundArray, i);
-
-			SectionBackground entry;
-			entry.load(item);
-
-			/*
-			 * One panel per slot. A hand-written document carrying two for the same slot would
-			 * otherwise leave which of them is drawn to the order of a lookup, so the first is
-			 * kept and the rest dropped rather than the question being left open.
-			 */
-			if (hasBackground(entry.slot))
-				continue;
-
+	loadArray(data, "backgrounds", [&](obs_data_t *item) {
+		SectionBackground entry;
+		entry.load(item);
+		/* One panel a slot: the first one in the file wins. */
+		if (!hasBackground(entry.slot))
 			backgrounds.append(entry);
-		}
-	}
+	});
 
+	/* No deeper than the cap, however deep a hand-written file goes; see kMaxSectionDepth. */
 	children.clear();
-	OBSDataArrayAutoRelease childArray = obs_data_get_array(data, "children");
-	if (childArray) {
-		const size_t count = obs_data_array_count(childArray);
-		children.reserve(count);
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(childArray, i);
-
-			Section child;
-			child.load(item);
-			/*
-			 * A sticky block inside a sticky block is not something the designer can
-			 * make, and is dropped rather than loaded: everything downstream -- the
-			 * layout, the playback, the pinned quad -- is written for one level, and a
-			 * hand-written document is not a reason to find out what two would do.
-			 */
-			if (child.type == SectionType::StickyBlock)
-				continue;
-
-			children.push_back(child);
-		}
+	if (loadDepth < kMaxSectionDepth) {
+		++loadDepth;
+		loadArray(data, "children", [&](obs_data_t *item) { children.emplace_back().load(item); });
+		--loadDepth;
 	}
 }
 
 Section Section::makeDefault(SectionType type)
 {
 	Section section;
-	section.type = type;
+	section.setType(type);
 
 	switch (type) {
 	case SectionType::Title:
@@ -1956,6 +2049,34 @@ Section Section::makeDefault(SectionType type)
 		section.paddingTop = 0;
 		section.paddingBottom = 0;
 		break;
+	case SectionType::Group:
+		section.children = {makeDefault(SectionType::Header), makeDefault(SectionType::TextList)};
+		section.paddingTop = 0;
+		section.paddingBottom = 0;
+		break;
+	case SectionType::Row:
+		section.children = {makeDefault(SectionType::TextList), makeDefault(SectionType::TextList)};
+		section.paddingTop = 0;
+		section.paddingBottom = 0;
+		break;
+	case SectionType::Table:
+		section.tableColumns = {{QStringLiteral("Team"), HAlign::Left, 3.0},
+					{QStringLiteral("W"), HAlign::Center, 1.0},
+					{QStringLiteral("L"), HAlign::Center, 1.0}};
+		for (const char *team : {"First Team", "Second Team", "Third Team"}) {
+			Entry entry;
+			entry.text = QString::fromUtf8(team);
+			entry.secondaryText = QStringLiteral("0");
+			entry.subtitle = QStringLiteral("0");
+			section.entries.append(entry);
+		}
+		section.style.pixelSize = 30;
+		section.secondaryStyle = section.style;
+		section.secondaryStyle.bold = true;
+		section.useSecondaryStyle = true;
+		section.columnGap = 32;
+		section.sectionWidth = 0.6;
+		break;
 	}
 
 	/*
@@ -2017,7 +2138,7 @@ QString Section::displayLabel() const
 	if (!label.isEmpty())
 		return label;
 
-	switch (type) {
+	switch (type()) {
 	case SectionType::Title:
 	case SectionType::TitleWithSubtitle:
 	case SectionType::TitleWithLogo:
@@ -2031,11 +2152,11 @@ QString Section::displayLabel() const
 		 * the line the eye lands on, and falling back to the subtitle would put the smaller of
 		 * the two lines in the list for a heading whose title is still to be typed.
 		 */
-		return text.isEmpty() ? QString::fromUtf8(sectionTypeName(type)) : text;
+		return text.isEmpty() ? QString::fromUtf8(sectionTypeName(type())) : text;
 
 	case SectionType::LogoTitle:
 	case SectionType::LogoHeader:
-		return logo.isEmpty() ? QString::fromUtf8(sectionTypeName(type))
+		return logo.isEmpty() ? QString::fromUtf8(sectionTypeName(type()))
 				      : QFileInfo(logo.path).completeBaseName();
 
 	case SectionType::SectionDivider: {
@@ -2060,8 +2181,8 @@ QString Section::displayLabel() const
 				break;
 		}
 		return line == DividerShape::None
-			       ? QString::fromUtf8(sectionTypeName(type))
-			       : QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type)),
+			       ? QString::fromUtf8(sectionTypeName(type()))
+			       : QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type())),
 							       QString::fromUtf8(dividerShapeName(line)));
 	}
 
@@ -2069,21 +2190,21 @@ QString Section::displayLabel() const
 		/* Named by its opening words, which is what a reader will recognize it by. */
 		const QString opening = text.simplified();
 		if (opening.isEmpty())
-			return QString::fromUtf8(sectionTypeName(type));
+			return QString::fromUtf8(sectionTypeName(type()));
 		return opening.size() > 32 ? opening.left(31) + QChar(0x2026) : opening;
 	}
 
 	case SectionType::QrCode:
 		return qrText.isEmpty()
-			       ? QString::fromUtf8(sectionTypeName(type))
-			       : QStringLiteral("%1: %2").arg(QString::fromUtf8(sectionTypeName(type)), qrText);
+			       ? QString::fromUtf8(sectionTypeName(type()))
+			       : QStringLiteral("%1: %2").arg(QString::fromUtf8(sectionTypeName(type())), qrText);
 
 	case SectionType::Spacer:
-		return QStringLiteral("%1 (%2 px)").arg(QString::fromUtf8(sectionTypeName(type))).arg(spacerHeight);
+		return QStringLiteral("%1 (%2 px)").arg(QString::fromUtf8(sectionTypeName(type()))).arg(spacerHeight);
 
 	case SectionType::Action: {
 		/* Named by what it does, since that is the only thing about it there is to tell apart. */
-		const QString name = QString::fromUtf8(sectionTypeName(type));
+		const QString name = QString::fromUtf8(sectionTypeName(type()));
 		if (actions.isEmpty())
 			return QStringLiteral("%1 (none)").arg(name);
 		if (actions.size() == 1)
@@ -2092,22 +2213,338 @@ QString Section::displayLabel() const
 	}
 
 	case SectionType::PageBreak:
-		return QString::fromUtf8(sectionTypeName(type));
+		return QString::fromUtf8(sectionTypeName(type()));
 
+	case SectionType::Group:
+	case SectionType::Row:
 	case SectionType::StickyBlock:
 		/*
 		 * Named by what it holds rather than by how long it holds for: the list is a list of
 		 * content, and the children are indented under it saying the same thing in more detail.
 		 */
 		return QStringLiteral("%1 (%2)")
-			.arg(QString::fromUtf8(sectionTypeName(type)))
+			.arg(QString::fromUtf8(sectionTypeName(type())))
 			.arg(static_cast<int>(children.size()));
 
 	default:
 		break;
 	}
 
-	return QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type))).arg(entries.size());
+	return QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type()))).arg(entries.size());
+}
+
+QString Document::variableValue(const QString &name) const
+{
+	for (const QVector<Variable> *list : {&variables, &ambientVariables}) {
+		for (const Variable &variable : *list) {
+			if (variable.name.compare(name.trimmed(), Qt::CaseInsensitive) == 0)
+				return variable.value.isNull() ? QStringLiteral("") : variable.value;
+		}
+	}
+	return QString();
+}
+
+bool Document::refreshAmbientVariables(const QString &sourceName)
+{
+	const QDateTime now = QDateTime::currentDateTime();
+	const QLocale locale;
+	const auto owned = [](char *text) {
+		const QString value = QString::fromUtf8(text);
+		bfree(text);
+		return value;
+	};
+	OBSSourceAutoRelease scene = obs_frontend_get_current_scene();
+
+	const QVector<Variable> next = {
+		{QStringLiteral("year"), now.toString(QStringLiteral("yyyy"))},
+		{QStringLiteral("month"), locale.monthName(now.date().month())},
+		{QStringLiteral("day"), QString::number(now.date().day())},
+		{QStringLiteral("weekday"), locale.dayName(now.date().dayOfWeek())},
+		{QStringLiteral("date"), locale.toString(now.date(), QLocale::LongFormat)},
+		{QStringLiteral("time"), locale.toString(now.time(), QLocale::ShortFormat)},
+		{QStringLiteral("scene"), scene ? QString::fromUtf8(obs_source_get_name(scene)) : QString()},
+		{QStringLiteral("profile"), owned(obs_frontend_get_current_profile())},
+		{QStringLiteral("collection"), owned(obs_frontend_get_current_scene_collection())},
+		{QStringLiteral("source"), sourceName},
+	};
+	if (next == ambientVariables)
+		return false;
+	ambientVariables = next;
+	return true;
+}
+
+bool Document::setVariable(const QString &name, const QString &value)
+{
+	const QString key = name.trimmed();
+	if (key.isEmpty())
+		return false;
+	for (Variable &variable : variables) {
+		if (variable.name.compare(key, Qt::CaseInsensitive) == 0) {
+			const bool changed = variable.value != value;
+			variable.value = value;
+			return changed;
+		}
+	}
+	variables.append(Variable{key, value});
+	return true;
+}
+
+namespace {
+
+/* What a text of the resolved document reads as; see Document::resolved. */
+QString plainOf(const QString &markup)
+{
+	return parseMarkup(markup).plain();
+}
+
+bool isBlank(const QString &text)
+{
+	return plainOf(text).trimmed().isEmpty();
+}
+
+/* Whether a section has anything to show, for SectionCondition::HasContent. */
+bool hasContent(const Section &section)
+{
+	if (section.shape.holdsSections()) {
+		/* Judged by its lists when it has any, so a heading does not keep an empty list's group. */
+		bool lists = false, listed = false, other = false;
+		const std::function<void(const Section &)> walk = [&](const Section &parent) {
+			for (const Section &child : parent.children) {
+				if (!child.visible)
+					continue;
+				if (child.shape.holdsSections()) {
+					walk(child);
+				} else if (child.shape.usesEntries()) {
+					lists = true;
+					listed = listed || hasContent(child);
+				} else {
+					other = other || hasContent(child);
+				}
+			}
+		};
+		walk(section);
+		return lists ? listed : other;
+	}
+	if (section.shape.usesEntries()) {
+		return std::any_of(section.entries.begin(), section.entries.end(), [](const Entry &entry) {
+			return !entry.logo.isEmpty() || !isBlank(entry.text) || !isBlank(entry.secondaryText) ||
+			       !isBlank(entry.subtitle) || !isBlank(entry.secondarySubtitle);
+		});
+	}
+	if (section.type() == SectionType::QrCode)
+		return !section.qrText.trimmed().isEmpty();
+	if (section.shape.usesText())
+		return !isBlank(section.text) || !isBlank(section.secondaryText);
+	return !section.shape.usesLogos() || !section.logo.isEmpty();
+}
+
+/* What a list is sorted by. A surname sorts ahead of the rest of the name it ends. */
+QString sortKey(const Entry &entry, EntrySortKey key)
+{
+	const QString text = plainOf(key == EntrySortKey::Secondary ? entry.secondaryText : entry.text).simplified();
+	return key == EntrySortKey::LastWord ? text.section(QLatin1Char(' '), -1) + QLatin1Char(' ') + text : text;
+}
+
+void arrangeEntries(Section &section)
+{
+	if (section.dedupeEntries) {
+		QSet<QString> seen;
+		QVector<Entry> kept;
+		for (const Entry &entry : std::as_const(section.entries)) {
+			QString key = entry.logo.path;
+			for (int column = 0; column < kStackLines + entry.extra.size(); ++column)
+				key += QChar(0x1f) + plainOf(entry.cell(column)).simplified().toCaseFolded();
+			if (!seen.contains(key)) {
+				seen.insert(key);
+				kept.append(entry);
+			}
+		}
+		section.entries = kept;
+	}
+	if (section.entrySort != EntrySort::None) {
+		/* Keys made once a row, not once a comparison, and the rows moved once at the end. */
+		QVector<std::pair<QString, int>> order;
+		for (int i = 0; i < section.entries.size(); ++i)
+			order.append({sortKey(section.entries.at(i), section.entrySortKey), i});
+		const bool descending = section.entrySort == EntrySort::Descending;
+		std::stable_sort(order.begin(), order.end(), [descending](const auto &a, const auto &b) {
+			return descending ? naturalLess(b.first, a.first) : naturalLess(a.first, b.first);
+		});
+		QVector<Entry> sorted;
+		for (const auto &[key, index] : std::as_const(order))
+			sorted.append(section.entries.at(index));
+		section.entries = sorted;
+	}
+}
+
+} // namespace
+
+QString ListBinding::feed() const
+{
+	static const QString scheme = QStringLiteral("feed:");
+	const QString name = source.trimmed();
+	return name.startsWith(scheme, Qt::CaseInsensitive) ? name.mid(scheme.size()).trimmed() : QString();
+}
+
+QVector<Entry> ListBinding::read(const CsvTable &table, bool skipEmpty) const
+{
+	enum { None, Text, LastText = 4, LogoPath, LogoHeight, Cell };
+
+	QVector<Entry> entries;
+	for (int row = header && !table.isEmpty() ? 1 : 0; row < table.size(); ++row) {
+		const QStringList &cells = table.at(row);
+
+		Entry entry;
+		bool hasContent = false;
+		for (int column = 0; column < cells.size(); ++column) {
+			if (!mapping.isEmpty() && column >= mapping.size())
+				break;
+			const int field = mapping.isEmpty() ? Text + column : mapping.at(column).toInt();
+			const QString value = cells.at(column).trimmed();
+			if (field <= None)
+				continue;
+
+			/* The four texts are a row's first four cells, whatever the list calls them. */
+			if (mapping.isEmpty() || field <= LastText)
+				entry.setCell(field - Text, value);
+			else if (field == LogoPath)
+				entry.logo.path = value;
+			else if (field >= Cell)
+				entry.setCell(field - Cell, value);
+			else if (const int height = value.toInt(); height > 0)
+				entry.logo.maxHeight = height;
+
+			hasContent = hasContent || !value.isEmpty();
+		}
+
+		if (!skipEmpty || hasContent)
+			entries.append(entry);
+	}
+	return entries;
+}
+
+void ListBinding::save(obs_data_t *data) const
+{
+	putValue(data, "source", source);
+	putValue(data, "header", header);
+	putValue(data, "live", live);
+	saveStrings(data, "mapping", mapping);
+}
+
+void ListBinding::load(obs_data_t *data)
+{
+	getValue(data, "source", source);
+	getValue(data, "header", header);
+	getValue(data, "live", live);
+	mapping = loadStrings(data, "mapping");
+}
+
+namespace {
+
+/* Every section of the roll, containers and what they hold alike. */
+template<typename Sections, typename Visit> void eachSection(Sections &sections, const Visit &visit)
+{
+	for (auto &section : sections) {
+		visit(section);
+		eachSection(section.children, visit);
+	}
+}
+
+template<typename Mine, typename Theirs> void takeRows(Mine &mine, const Theirs &theirs)
+{
+	if (std::size(mine) != std::size(theirs))
+		return;
+	auto other = std::begin(theirs);
+	for (Section &section : mine) {
+		if (section.binding.isBound() && section.binding == other->binding)
+			section.entries = other->entries;
+		takeRows(section.children, other->children);
+		++other;
+	}
+}
+
+} // namespace
+
+bool Document::fillLists(const std::function<const CsvTable *(const ListBinding &)> &rows, bool append)
+{
+	bool changed = false;
+	eachSection(sections, [&](Section &section) {
+		const CsvTable *table = section.binding.isBound() ? rows(section.binding) : nullptr;
+		if (!table)
+			return;
+		const QVector<Entry> entries =
+			(append ? section.entries : QVector<Entry>()) + section.binding.read(*table);
+		changed = changed || entries != section.entries;
+		section.entries = entries;
+	});
+	return changed;
+}
+
+void Document::takeBoundRows(const Document &from)
+{
+	takeRows(sections, from.sections);
+}
+
+QStringList Document::listSources(bool liveOnly) const
+{
+	QStringList sources;
+	eachSection(sections, [&](const Section &section) {
+		const ListBinding &binding = section.binding;
+		if (binding.isBound() && binding.feed().isEmpty() && (binding.live || !liveOnly) &&
+		    !sources.contains(binding.source))
+			sources.append(binding.source);
+	});
+	return sources;
+}
+
+Document Document::resolved() const
+{
+	Document out = *this;
+	const QVector<Variable> all = variables + ambientVariables;
+
+	const std::function<void(Section &)> walk = [&](Section &section) {
+		for (Section &child : section.children)
+			walk(child);
+
+		{
+			/*
+			 * Every text leaves here as markup, whichever way the roll is set: with markup on,
+			 * as typed with its variables filled in; with it off, escaped so that it reads as
+			 * exactly what was typed. The renderer then has one thing to read and no flag to ask.
+			 */
+			const auto read = [&](QString &text) {
+				text = markup ? expandVariables(text, all) : escapeMarkup(text);
+			};
+			read(section.text);
+			read(section.secondaryText);
+			if (markup)
+				section.qrText = expandVariables(section.qrText, all, false);
+			for (TableColumn &column : section.tableColumns)
+				read(column.header);
+			for (Entry &entry : section.entries) {
+				for (QString *text :
+				     {&entry.text, &entry.secondaryText, &entry.subtitle, &entry.secondarySubtitle})
+					read(*text);
+				for (QString &text : entry.extra)
+					read(text);
+			}
+			for (DividerLane &lane : section.divider.lanes) {
+				for (DividerElement &element : lane.elements)
+					read(element.text);
+			}
+		}
+		arrangeEntries(section);
+
+		if (section.condition == SectionCondition::Always || !section.visible)
+			return;
+		const bool set = !variableValue(section.conditionVariable).trimmed().isEmpty();
+		section.visible = section.condition == SectionCondition::HasContent    ? hasContent(section)
+				  : section.condition == SectionCondition::VariableSet ? set
+										       : !set;
+	};
+	for (Section &section : out.sections)
+		walk(section);
+	return out;
 }
 
 const TextStyle *Document::findStylePreset(const QString &name) const
@@ -2491,13 +2928,13 @@ QVector<FontUse> Document::usedFonts() const
 		 * than assumed: reporting a font for a roll whose every divider is pure artwork
 		 * would send the user hunting for a substitution that never happened.
 		 */
-		const bool dividerText = section.type == SectionType::SectionDivider && section.divider.hasText();
+		const bool dividerText = section.type() == SectionType::SectionDivider && section.divider.hasText();
 
-		if (!sectionUsesText(section.type) && !dividerText)
+		if (!section.shape.usesText() && !dividerText)
 			return;
 
 		/* A code with no caption draws no text at all. */
-		if (section.type == SectionType::QrCode && section.text.isEmpty())
+		if (section.type() == SectionType::QrCode && section.text.isEmpty())
 			return;
 
 		consider(effectiveStyle(section));
@@ -2508,13 +2945,13 @@ QVector<FontUse> Document::usedFonts() const
 		 * they are drawn only when the section turns them on, and a family reported for a
 		 * roll that never draws it is a font hunt with nothing at the end of it.
 		 */
-		if (sectionStacksSubtitles(section) && section.type == SectionType::Bridged) {
+		if (sectionStacksSubtitles(section) && section.type() == SectionType::Bridged) {
 			consider(effectiveRowSubtitleStyle(section));
 			consider(effectiveRowSecondarySubtitleStyle(section));
 		}
 
 		/* A stack's third and fourth lines, the same two styles, drawn whenever they hold text. */
-		if (sectionStacksLines(section.type)) {
+		if (section.shape.stacksLines()) {
 			const auto holds = [&section](QString Entry::*field) {
 				return std::any_of(section.entries.cbegin(), section.entries.cend(),
 						   [field](const Entry &entry) { return !(entry.*field).isEmpty(); });
@@ -2690,6 +3127,9 @@ Document Document::contentOnly() const
 	content.manualScroll = false;
 	content.scrollPosition = 0.0;
 	content.endingAction = EndingActionConfig();
+	content.endingActions.clear();
+	content.fitMediaSource.clear();
+	content.fitMediaSeconds = 0.0;
 	/*
 	 * The playback mode, the fit, the edge fade and the page settings all decide when and where
 	 * pictures are shown, never what is in them: pages are cut from the strip as it is laid out, and
@@ -2741,6 +3181,15 @@ void Document::save(obs_data_t *data) const
 	obs_data_set_int(data, "page_margin", pageMargin);
 
 	endingAction.save(data);
+	saveArray(
+		data, "ending_actions", endingActions.size(),
+		[](obs_data_t *item, int index, const void *context) {
+			static_cast<const QVector<EndingActionConfig> *>(context)->at(index).save(item, "");
+		},
+		&endingActions);
+	obs_data_set_string(data, "fit_media_source", fitMediaSource.toUtf8().constData());
+	obs_data_set_bool(data, "markup", markup);
+	saveVariables(data, variables);
 
 	saveArray(
 		data, "style_presets", stylePresets.size(),
@@ -2854,6 +3303,17 @@ void Document::load(obs_data_t *data, bool *migrated)
 	pageMargin = std::clamp(whole("page_margin", 48), 0, 4096);
 
 	endingAction.load(data);
+	endingActions.clear();
+	loadArray(data, "ending_actions", [&](obs_data_t *item) { endingActions.emplace_back().load(item, ""); });
+	fitMediaSource = QString::fromUtf8(obs_data_get_string(data, "fit_media_source"));
+
+	/*
+	 * A roll written before markup existed keeps its asterisks and braces as typed; a new one, and
+	 * one saved since, reads them unless it says otherwise.
+	 */
+	markup = obs_data_has_user_value(data, "markup") ? obs_data_get_bool(data, "markup")
+							 : schema >= 3 || !obs_data_has_user_value(data, "sections");
+	variables = loadVariables(data);
 
 	stylePresets.clear();
 	OBSDataArrayAutoRelease presetArray = obs_data_get_array(data, "style_presets");

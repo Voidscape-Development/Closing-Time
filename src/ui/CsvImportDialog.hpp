@@ -50,7 +50,11 @@ public:
 	 * has two texts or four. It is passed rather than derived from the type because it is a
 	 * property of the section being imported into, not of its type.
 	 */
-	explicit CsvImportDialog(SectionType targetType, bool rowSubtitles = false, QWidget *parent = nullptr);
+	explicit CsvImportDialog(SectionType targetType, bool rowSubtitles = false, QWidget *parent = nullptr,
+				 const QStringList &tableHeaders = {});
+
+	/* Where the rows came from and how each column was read: what the section is then bound to. */
+	ListBinding binding() const;
 
 	/* Valid once the dialog has been accepted. */
 	QVector<Entry> entries() const { return imported; }
@@ -58,7 +62,11 @@ public:
 
 private:
 	/* A field of Entry that a CSV column can be mapped onto. */
-	enum class Field { Ignore, Text, SecondaryText, Subtitle, SecondarySubtitle, LogoPath, LogoHeight };
+	/*
+	 * Saved by number in a section's import mapping, so new ones go at the end. `Cell` and every
+	 * number after it is a column of a Table, counted from its first.
+	 */
+	enum class Field { Ignore, Text, SecondaryText, Subtitle, SecondarySubtitle, LogoPath, LogoHeight, Cell };
 
 	void browse();
 	void reloadFile();
@@ -66,6 +74,7 @@ private:
 	void rebuildMappingPanel();
 	/* Re-labels the mapping rows in place, so toggling the header row keeps the mapping. */
 	void updateMappingNames();
+	QStringList mappingIds() const;
 	void accept() override;
 
 	QVector<Field> availableFields() const;
@@ -75,6 +84,7 @@ private:
 
 	SectionType targetType;
 	bool rowSubtitles = false;
+	QStringList tableHeaders;
 
 	QLineEdit *pathEdit = nullptr;
 	QPushButton *browseButton = nullptr;

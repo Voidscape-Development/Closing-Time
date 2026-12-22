@@ -107,9 +107,34 @@ enum class Phase {
 	Running,
 };
 
-/* One chunk of one layer, on the GPU. */
-struct ChunkTexture {
+/*
+ * A page of the atlas. A roll is hundreds of small pictures -- a line of type each -- and a texture
+ * apiece is a draw call apiece; packed into pages, everything on a page is drawn in one. Pictures are
+ * put down in shelves, left to right and top to bottom, a clear pixel apart, and a place is never used
+ * twice: a page goes all at once, when nothing on it has been wanted for a while. A roll moves one
+ * way, so what shares a page was wanted together and stops being wanted together.
+ */
+constexpr int kPageWidth = 2048;
+constexpr int kPageHeight = 1024;
+/* Taller than this and a picture has a texture to itself: it would waste the shelf it stood on. */
+constexpr int kPageTallest = 256;
+
+struct AtlasPage {
 	gs_texture_t *texture = nullptr;
+	/* Where the next picture goes, and how tall the shelf it goes on has grown. */
+	int x = 0;
+	int y = 0;
+	int shelf = 0;
+	uint64_t lastWanted = 0;
+};
+
+/* One piece of one layer, on the GPU. */
+struct ChunkTexture {
+	/* The page it is on, or a texture of its own when `page` is -1. */
+	gs_texture_t *texture = nullptr;
+	int page = -1;
+	/* Its rectangle in that texture. */
+	QRect at;
 	/* The video frame it was last wanted in; see kTextureGraceNs. */
 	uint64_t lastWanted = 0;
 	/*
@@ -213,6 +238,9 @@ struct CreditsSourceData {
 
 	/* Chunks on the GPU, by chunk key -- shared between layouts, which is what makes a rebuild cheap. */
 	QHash<quint64, ChunkTexture> textures;
+	std::vector<AtlasPage> pages;
+	/* How many draw calls the last frame took; read by get_state, for the tests. */
+	std::atomic<int> draws{0};
 	/* Chunks rasterized and waiting for their upload, by chunk key. */
 	struct ReadyChunk {
 		QImage image;
@@ -230,6 +258,9 @@ struct CreditsSourceData {
 	 * the multiview is rendered several times a frame.
 	 */
 	uint64_t lastUploadFrame = UINT64_MAX;
+	qint64 uploadedThisFrame = 0;
+	/* Where a run of draws is put together before it is shown faded; see videoRender. */
+	gs_texrender_t *scratch = nullptr;
 	/* Set once a frame has gone out without a picture it needed, so it is logged once per layout. */
 	bool fellBehind = false;
 	/* The video frame the source was last drawn in, which is how a plan knows it is being looked at. */
@@ -263,6 +294,8 @@ struct CreditsSourceData {
 	/* Set once the roll has finished and said so; reset when it is armed again. */
 	bool finished = false;
 	bool actionPending = false;
+	/* Seconds since the roll finished, while any of its further ending actions is still to run; else -1. */
+	double sinceFinish = -1.0;
 	double actionRemaining = 0.0;
 	/*
 	 * Action sections. `cueClock` is the roll time the actions have been run up to -- negative before
@@ -431,14 +464,21 @@ void runRebuild(CreditsSourceData *data, const Document &document, const QString
  *
  * Graphics thread only.
  */
+/* A line of a roll is a few tens of kilobytes; a panel's band can be megabytes, and is the frame's one. */
+constexpr qint64 kUploadAheadBytes = 512 * 1024;
+
 bool uploadSpent(const CreditsSourceData *data)
 {
-	return data->lastUploadFrame == obs_get_video_frame_time();
+	return data->lastUploadFrame == obs_get_video_frame_time() && data->uploadedThisFrame >= kUploadAheadBytes;
 }
 
-void spendUpload(CreditsSourceData *data)
+void spendUpload(CreditsSourceData *data, qint64 bytes)
 {
-	data->lastUploadFrame = obs_get_video_frame_time();
+	const uint64_t frame = obs_get_video_frame_time();
+	if (data->lastUploadFrame != frame)
+		data->uploadedThisFrame = 0;
+	data->lastUploadFrame = frame;
+	data->uploadedThisFrame += bytes;
 }
 
 /*
@@ -457,6 +497,77 @@ gs_texture_t *createTexture(const QImage &image, uint32_t flags)
 	const uint8_t *bits = image.constBits();
 	return gs_texture_create(static_cast<uint32_t>(image.width()), static_cast<uint32_t>(image.height()), GS_BGRA,
 				 1, &bits, flags);
+}
+
+/*
+ * Puts a picture on a page of the atlas, and says where. False when it has to have a texture of its
+ * own: it is too big, or it has ink on its edge. A picture cut down to its ink keeps a clear pixel
+ * round it, so one with ink on an edge was cut there -- a band of a tall panel, which meets the next
+ * band exactly because sampling past its edge repeats the edge. On a page it would fade into the gap.
+ *
+ * Graphics thread only; requires an active graphics context.
+ */
+bool placeOnPage(CreditsSourceData *data, const QImage &image, ChunkTexture *placed)
+{
+	const int width = image.width();
+	const int height = image.height();
+	if (width > kPageWidth || height > kPageTallest || image.format() != QImage::Format_ARGB32_Premultiplied)
+		return false;
+
+	const auto *first = reinterpret_cast<const QRgb *>(image.constScanLine(0));
+	const auto *last = reinterpret_cast<const QRgb *>(image.constScanLine(height - 1));
+	for (int x = 0; x < width; ++x) {
+		if (qAlpha(first[x]) || qAlpha(last[x]))
+			return false;
+	}
+	for (int y = 0; y < height; ++y) {
+		const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+		if (qAlpha(row[0]) || qAlpha(row[width - 1]))
+			return false;
+	}
+
+	/* The first page with room; a page that is asked and has none on this shelf starts the next. */
+	int index = -1;
+	for (int at = 0; at < static_cast<int>(data->pages.size()) && index < 0; ++at) {
+		AtlasPage &page = data->pages[at];
+		if (!page.texture)
+			continue;
+		if (page.x + width > kPageWidth)
+			page = AtlasPage{page.texture, 0, page.y + page.shelf + 1, 0, page.lastWanted};
+		if (page.y + height <= kPageHeight)
+			index = at;
+	}
+
+	if (index < 0) {
+		const QByteArray clear(kPageWidth * kPageHeight * 4, '\0');
+		const auto *bits = reinterpret_cast<const uint8_t *>(clear.constData());
+		gs_texture_t *texture = gs_texture_create(kPageWidth, kPageHeight, GS_BGRA, 1, &bits, 0);
+		if (!texture)
+			return false;
+
+		const auto free = std::find_if(data->pages.begin(), data->pages.end(),
+					       [](const AtlasPage &page) { return !page.texture; });
+		index = static_cast<int>(free - data->pages.begin());
+		if (free == data->pages.end())
+			data->pages.emplace_back();
+		data->pages[index] = AtlasPage{texture};
+	}
+
+	gs_texture_t *picture = createTexture(image, 0);
+	if (!picture)
+		return false;
+
+	AtlasPage &page = data->pages[index];
+	gs_copy_texture_region(page.texture, static_cast<uint32_t>(page.x), static_cast<uint32_t>(page.y), picture, 0,
+			       0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+	gs_texture_destroy(picture);
+
+	placed->texture = page.texture;
+	placed->page = index;
+	placed->at = QRect(page.x, page.y, width, height);
+	page.x += width + 1;
+	page.shelf = std::max(page.shelf, height);
+	return true;
 }
 
 /* Takes whatever the render thread has finished off its hands. Graphics thread only. */
@@ -492,22 +603,27 @@ bool uploadChunk(CreditsSourceData *data, quint64 key, bool now)
 	if (!now && uploadSpent(data))
 		return false;
 
-	gs_texture_t *texture = createTexture(it->image, 0);
-	if (!texture) {
+	ChunkTexture placed;
+	placed.lastWanted = obs_get_video_frame_time();
+	placed.offset = it->image.offset();
+	if (!placeOnPage(data, it->image, &placed)) {
+		placed.texture = createTexture(it->image, 0);
+		placed.at = QRect(QPoint(0, 0), it->image.size());
+	}
+	if (!placed.texture) {
 		obs_log(LOG_ERROR, "failed to allocate a %dx%d credit roll texture", it->image.width(),
 			it->image.height());
 		/* Not asked for again: a roll too big for the GPU says so once, not once a frame. */
 		data->failed.insert(key);
 	}
 
-	const QPoint pictureOffset = it->image.offset();
+	spendUpload(data, it->image.sizeInBytes());
 	data->ready.erase(it);
-	spendUpload(data);
 
-	if (!texture)
+	if (!placed.texture)
 		return false;
 
-	data->textures.insert(key, ChunkTexture{texture, obs_get_video_frame_time(), pictureOffset});
+	data->textures.insert(key, placed);
 	return true;
 }
 
@@ -664,38 +780,62 @@ void planPictures(CreditsSourceData *data)
  */
 void uploadAhead(CreditsSourceData *data)
 {
-	if (data->ready.isEmpty() || uploadSpent(data))
-		return;
-
-	uploadChunk(data, data->ready.constBegin().key(), false);
+	while (!data->ready.isEmpty() && !uploadSpent(data))
+		uploadChunk(data, data->ready.constBegin().key(), false);
 }
 
 /*
- * Lets go of every texture nobody has wanted for a while, and every picture that came back for a
- * chunk nobody wants any more.
+ * Finds, and with `release` lets go of, every texture nobody has wanted for a while and every picture
+ * that came back for a piece nobody wants any more. A piece on a page is wanted as long as anything
+ * on its page is: the page goes whole. Returns whether there was anything to let go of.
  *
- * Graphics thread only; requires an active graphics context.
+ * Graphics thread only; with `release`, requires an active graphics context.
  */
-void evict(CreditsSourceData *data)
+bool sweep(CreditsSourceData *data, bool release)
 {
 	const uint64_t now = obs_get_video_frame_time();
+	const auto old = [now](uint64_t wanted) {
+		return now - wanted > kTextureGraceNs;
+	};
 
-	for (auto it = data->textures.begin(); it != data->textures.end();) {
-		if (now - it->lastWanted > kTextureGraceNs) {
+	for (const ChunkTexture &chunk : std::as_const(data->textures)) {
+		if (chunk.page >= 0)
+			data->pages[chunk.page].lastWanted =
+				std::max(data->pages[chunk.page].lastWanted, chunk.lastWanted);
+	}
+	const auto stale = [&](const ChunkTexture &chunk) {
+		return old(chunk.page < 0 ? chunk.lastWanted : data->pages[chunk.page].lastWanted);
+	};
+	/* A picture still waiting for its upload once the roll has moved past it was wanted too late. */
+	const auto late = [&](const CreditsSourceData::ReadyChunk &chunk) {
+		return old(chunk.lastWanted);
+	};
+
+	const bool any = std::any_of(data->textures.cbegin(), data->textures.cend(), stale) ||
+			 std::any_of(data->ready.cbegin(), data->ready.cend(), late);
+	if (!any || !release)
+		return any;
+
+	data->textures.removeIf([&](auto it) {
+		if (!stale(*it))
+			return false;
+		if (it->page < 0)
 			gs_texture_destroy(it->texture);
-			it = data->textures.erase(it);
-		} else {
-			++it;
+		return true;
+	});
+	for (AtlasPage &page : data->pages) {
+		if (page.texture && old(page.lastWanted)) {
+			gs_texture_destroy(page.texture);
+			page = AtlasPage();
 		}
 	}
+	data->ready.removeIf([&](auto it) { return late(*it); });
+	return true;
+}
 
-	/* A picture still waiting for its upload once the roll has moved past it was wanted too late. */
-	for (auto it = data->ready.begin(); it != data->ready.end();) {
-		if (now - it->lastWanted > kTextureGraceNs)
-			it = data->ready.erase(it);
-		else
-			++it;
-	}
+void evict(CreditsSourceData *data)
+{
+	sweep(data, true);
 }
 
 /*
@@ -712,22 +852,11 @@ void evict(CreditsSourceData *data)
  */
 void evictUnrendered(CreditsSourceData *data)
 {
-	const uint64_t now = obs_get_video_frame_time();
-	if (now - data->lastRendered <= kTextureGraceNs)
-		return;
-
-	const bool stale =
-		std::any_of(data->textures.cbegin(), data->textures.cend(),
-			    [now](const ChunkTexture &chunk) { return now - chunk.lastWanted > kTextureGraceNs; }) ||
-		std::any_of(data->ready.cbegin(), data->ready.cend(),
-			    [now](const CreditsSourceData::ReadyChunk &chunk) {
-				    return now - chunk.lastWanted > kTextureGraceNs;
-			    });
-	if (!stale)
+	if (obs_get_video_frame_time() - data->lastRendered <= kTextureGraceNs || !sweep(data, false))
 		return;
 
 	obs_enter_graphics();
-	evict(data);
+	sweep(data, true);
 	obs_leave_graphics();
 }
 
@@ -746,9 +875,14 @@ void releaseLogoTextures(CreditsSourceData *data)
 /* Graphics thread only; requires an active graphics context. */
 void releaseTextures(CreditsSourceData *data)
 {
-	for (ChunkTexture &chunk : data->textures)
-		gs_texture_destroy(chunk.texture);
+	for (ChunkTexture &chunk : data->textures) {
+		if (chunk.page < 0)
+			gs_texture_destroy(chunk.texture);
+	}
+	for (AtlasPage &page : data->pages)
+		gs_texture_destroy(page.texture);
 	data->textures.clear();
+	data->pages.clear();
 	data->ready.clear();
 	releaseLogoTextures(data);
 }
@@ -888,6 +1022,7 @@ void resetRollLocked(CreditsSourceData *data)
 	data->finished = false;
 	data->actionPending = false;
 	data->actionRemaining = 0.0;
+	data->sinceFinish = -1.0;
 
 	/*
 	 * A roll going back to its start puts back what its Action sections changed: a restart is a
@@ -909,10 +1044,20 @@ void armRollLocked(CreditsSourceData *data, double startDelay)
 	data->phase = startDelay > 0.0 ? Phase::Delaying : Phase::Running;
 }
 
+/*
+ * A roll started from the top, by whatever asked for it. Lists that follow a file or a sheet are read
+ * again for each showing; see refreshLists. Callers must hold stateMutex.
+ */
+void startRollLocked(CreditsSourceData *data)
+{
+	refreshLists(data->source, data->document.listSources(true));
+	armRollLocked(data, data->startDelay);
+}
+
 void armRoll(CreditsSourceData *data)
 {
 	std::lock_guard<std::mutex> lock(data->stateMutex);
-	armRollLocked(data, data->startDelay);
+	startRollLocked(data);
 }
 
 void resetRoll(CreditsSourceData *data)
@@ -1045,6 +1190,8 @@ void advance(CreditsSourceData *data, double seconds)
 
 	bool finishedNow = false;
 	bool fireAction = false;
+	/* The further ending actions whose delay ran out in this step: those in (after, upTo]. */
+	double after = 0.0, upTo = -1.0;
 	{
 		std::lock_guard<std::mutex> lock(data->stateMutex);
 
@@ -1062,6 +1209,9 @@ void advance(CreditsSourceData *data, double seconds)
 		if (data->phase == Phase::Running && !data->finished && data->live && data->rollTime >= finishTime) {
 			data->finished = true;
 			finishedNow = true;
+			data->sinceFinish = 0.0;
+			after = -1.0;
+			upTo = 0.0;
 
 			if (document.endingAction.type != EndingActionType::None) {
 				if (document.endingAction.delay <= 0.0) {
@@ -1079,6 +1229,11 @@ void advance(CreditsSourceData *data, double seconds)
 				fireAction = true;
 			}
 		}
+
+		if (!finishedNow && data->sinceFinish >= 0.0) {
+			after = data->sinceFinish;
+			upTo = data->sinceFinish += seconds;
+		}
 	}
 
 	runCues(data);
@@ -1091,6 +1246,18 @@ void advance(CreditsSourceData *data, double seconds)
 
 	if (fireAction)
 		document.endingAction.execute(data->source);
+
+	bool waiting = false;
+	for (const EndingActionConfig &action : document.endingActions) {
+		const double delay = std::max(0.0, action.delay);
+		if (delay > after && delay <= upTo)
+			action.execute(data->source);
+		waiting = waiting || delay > upTo;
+	}
+	if (upTo >= 0.0 && !waiting) {
+		std::lock_guard<std::mutex> lock(data->stateMutex);
+		data->sinceFinish = -1.0;
+	}
 }
 
 /* ------------------------------------------------------------------------- callbacks */
@@ -1126,18 +1293,58 @@ void writeDocumentBack(CreditsSourceData *data)
 	obs_source_update(data->source, settings);
 }
 
+/* Everything a new timeline is built from without laying the roll out again; see applyPlayback. */
+auto playbackOf(const Document &document)
+{
+	TimelineInputs inputs;
+	applyPlayback(&inputs, document);
+	return std::make_tuple(inputs.scrollSpeed, inputs.loop, inputs.mode, inputs.fitSeconds, inputs.pageHold,
+			       inputs.pageTransition, inputs.pageTransitionTime, inputs.pageAnchor, inputs.pageMargin);
+}
+
+/*
+ * What the roll takes from outside itself, asked about once a second: the variables OBS supplies, and
+ * the length of the media source the roll is fitted to. A change to a variable lays the roll out again
+ * only when it changes what is drawn; a change to the length is a new timeline over the same pictures.
+ */
+void refreshAmbient(CreditsSourceData *data)
+{
+	Document &document = data->document;
+	const QVector<Variable> was = document.ambientVariables;
+	if (document.refreshAmbientVariables(QString::fromUtf8(obs_source_get_name(data->source)))) {
+		Document content = document.contentOnly();
+		Document before = content;
+		before.ambientVariables = was;
+		const bool redraw = !(content.resolved() == before.resolved());
+		data->renderedFrom = std::move(content);
+		if (redraw)
+			queueRebuild(data);
+	}
+
+	const auto previous = playbackOf(document);
+	OBSSourceAutoRelease media = document.fitMediaSource.isEmpty()
+					     ? nullptr
+					     : obs_get_source_by_name(document.fitMediaSource.toUtf8().constData());
+	document.fitMediaSeconds = media ? std::max<int64_t>(0, obs_source_media_get_duration(media)) / 1000.0 : 0.0;
+	if (data->live && playbackOf(document) != previous) {
+		RollTimeline next = timelineFor(*data->live, document);
+		{
+			std::lock_guard<std::mutex> lock(data->stateMutex);
+			data->rollTime = data->timeline.rebase(data->rollTime, next);
+			if (data->cueClock >= 0.0)
+				data->cueClock = data->timeline.rebase(data->cueClock, next);
+			data->duration = next.finishTime();
+		}
+		data->timeline = std::move(next);
+		if (data->staged)
+			data->staged->timeline = timelineFor(*data->staged->layout, document);
+	}
+}
+
 void update(void *raw, obs_data_t *settings)
 {
 	auto *data = static_cast<CreditsSourceData *>(raw);
 
-	/* Everything a new timeline is built from without laying the roll out again; see applyPlayback. */
-	const auto playbackOf = [](const Document &document) {
-		TimelineInputs inputs;
-		applyPlayback(&inputs, document);
-		return std::make_tuple(inputs.scrollSpeed, inputs.loop, inputs.mode, inputs.fitSeconds, inputs.pageHold,
-				       inputs.pageTransition, inputs.pageTransitionTime, inputs.pageAnchor,
-				       inputs.pageMargin);
-	};
 	const auto previousPlayback = playbackOf(data->document);
 
 	/*
@@ -1157,6 +1364,19 @@ void update(void *raw, obs_data_t *settings)
 	 */
 	Document content = data->document.contentOnly();
 	const bool contentChanged = !(content == data->renderedFrom);
+
+	/*
+	 * What reaches the roll from outside -- a variable set over obs-websocket, new rows for a bound
+	 * list -- changes what is drawn and nothing else: the roll is laid out again under the frame and
+	 * carries on from where it is.
+	 */
+	bool restart = false;
+	if (contentChanged) {
+		Document sameData = data->renderedFrom;
+		sameData.variables = content.variables;
+		sameData.takeBoundRows(content);
+		restart = !(content == sameData);
+	}
 	if (contentChanged) {
 		data->renderedFrom = std::move(content);
 		queueRebuild(data);
@@ -1188,7 +1408,7 @@ void update(void *raw, obs_data_t *settings)
 	 */
 	std::lock_guard<std::mutex> lock(data->stateMutex);
 	data->startDelay = data->document.startDelay;
-	if (data->phase != Phase::Idle && contentChanged)
+	if (data->phase != Phase::Idle && restart)
 		armRollLocked(data, data->startDelay);
 }
 
@@ -1215,7 +1435,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 			auto *self = static_cast<CreditsSourceData *>(param);
 			std::lock_guard<std::mutex> lock(self->stateMutex);
 			if (self->phase == Phase::Idle || self->finished)
-				armRollLocked(self, self->startDelay);
+				startRollLocked(self);
 			else
 				self->paused = false;
 		},
@@ -1239,7 +1459,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 	/* What the websocket vendor's GetState reports; see RollControl. */
 	proc_handler_add(
 		procs,
-		"void get_state(out string phase, out float time, out float duration, out bool finished, out bool paused)",
+		"void get_state(out string phase, out float time, out float duration, out bool finished, out bool paused, out int draws)",
 		[](void *param, calldata_t *call) {
 			auto *self = static_cast<CreditsSourceData *>(param);
 			std::lock_guard<std::mutex> lock(self->stateMutex);
@@ -1252,6 +1472,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 			calldata_set_float(call, "duration", self->duration);
 			calldata_set_bool(call, "finished", self->finished);
 			calldata_set_bool(call, "paused", self->paused);
+			calldata_set_int(call, "draws", self->draws);
 		},
 		data);
 
@@ -1264,7 +1485,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 			auto *self = static_cast<CreditsSourceData *>(param);
 			std::unique_lock<std::mutex> lock(self->stateMutex);
 			if (self->phase == Phase::Idle || self->finished)
-				armRollLocked(self, self->startDelay);
+				startRollLocked(self);
 			else
 				self->paused = false;
 		},
@@ -1329,6 +1550,7 @@ void destroy(void *raw)
 	releaseTextures(data);
 	if (data->effect)
 		gs_effect_destroy(data->effect);
+	gs_texrender_destroy(data->scratch);
 	obs_leave_graphics();
 
 	delete data;
@@ -1391,6 +1613,7 @@ void videoTick(void *raw, float seconds)
 	data->libraryPollElapsed += seconds;
 	if (data->libraryPollElapsed >= kLibraryPollSeconds) {
 		data->libraryPollElapsed = 0.0;
+		refreshAmbient(data);
 
 		/*
 		 * One poll in the queue at a time for the whole machine. Every roll asks once a second,
@@ -1521,12 +1744,28 @@ float4 PSDraw(VertOut vert_in) : TARGET
 	return float4(linear_rgb * rgba.a, rgba.a) * (alpha * fade);
 }
 
+float4 PSComposite(VertOut vert_in) : TARGET
+{
+	float y = vert_in.canvas.y;
+	float fade = lerp(1.0, edge_ramp(y, fade_top) * edge_ramp(canvas_height - y, fade_bottom), fade_on);
+	return image.Sample(textureSampler, vert_in.uv) * (alpha * fade);
+}
+
 technique Draw
 {
 	pass
 	{
 		vertex_shader = VSDefault(vert_in);
 		pixel_shader  = PSDraw(vert_in);
+	}
+}
+
+technique Composite
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSComposite(vert_in);
 	}
 }
 )";
@@ -1591,49 +1830,73 @@ void drawBackground(const QColor &color, int width, int height, bool linear)
 }
 
 /*
- * Draws one textured quad: `target` in canvas pixels, `source` in the texture's own.
+ * Draws textured quads, `target` in canvas pixels and `source` in the texture's own, sending those
+ * that follow one another from the same texture -- the pieces on a page of the atlas -- as one draw.
  *
  * Built vertex by vertex rather than through gs_draw_sprite_subregion, because the scroll position
  * is fractional and that call is not: it takes whole texels, so a picture cut at the canvas's edge
  * would end short of it by the fraction that was dropped -- a sliver along the bottom that content
- * entering from below appears to pop through rather than slide into. Four vertices carrying the
- * fraction in both the positions and the texture coordinates cost nothing per frame and land the
- * edge exactly.
+ * entering from below appears to pop through rather than slide into.
+ *
+ * Inside an effect's pass. `flush` before the pass ends.
  */
-void drawQuad(gs_texture_t *texture, const QRectF &target, const QRectF &source)
-{
-	const double width = gs_texture_get_width(texture);
-	const double height = gs_texture_get_height(texture);
-	if (width <= 0.0 || height <= 0.0 || target.isEmpty())
-		return;
+struct QuadBatch {
+	gs_eparam_t *image = nullptr;
+	gs_texture_t *texture = nullptr;
+	int quads = 0;
+	int draws = 0;
 
-	const auto x0 = static_cast<float>(target.left());
-	const auto x1 = static_cast<float>(target.right());
-	const auto y0 = static_cast<float>(target.top());
-	const auto y1 = static_cast<float>(target.bottom());
-	const auto u0 = static_cast<float>(source.left() / width);
-	const auto u1 = static_cast<float>(source.right() / width);
-	const auto v0 = static_cast<float>(source.top() / height);
-	const auto v1 = static_cast<float>(source.bottom() / height);
+	void add(gs_texture_t *from, const QRectF &target, const QRectF &source)
+	{
+		const double width = gs_texture_get_width(from);
+		const double height = gs_texture_get_height(from);
+		if (width <= 0.0 || height <= 0.0 || target.isEmpty())
+			return;
 
-	/* Vertices in the order libobs builds its own sprites for a triangle strip: tl, tr, bl, br. */
-	gs_render_start(false);
-	gs_texcoord(u0, v0, 0);
-	gs_vertex2f(x0, y0);
-	gs_texcoord(u1, v0, 0);
-	gs_vertex2f(x1, y0);
-	gs_texcoord(u0, v1, 0);
-	gs_vertex2f(x0, y1);
-	gs_texcoord(u1, v1, 0);
-	gs_vertex2f(x1, y1);
-	gs_render_stop(GS_TRISTRIP);
-}
+		/* libobs's immediate buffer holds 512 vertices. */
+		if (from != texture || quads == 85)
+			flush();
+		if (!quads) {
+			texture = from;
+			gs_effect_set_texture(image, from);
+			gs_render_start(false);
+		}
+		++quads;
+
+		const auto x0 = static_cast<float>(target.left());
+		const auto x1 = static_cast<float>(target.right());
+		const auto y0 = static_cast<float>(target.top());
+		const auto y1 = static_cast<float>(target.bottom());
+		const auto u0 = static_cast<float>(source.left() / width);
+		const auto u1 = static_cast<float>(source.right() / width);
+		const auto v0 = static_cast<float>(source.top() / height);
+		const auto v1 = static_cast<float>(source.bottom() / height);
+
+		/* Two triangles, wound as libobs winds its own sprites: tl, tr, bl and bl, tr, br. */
+		const float corners[6][4] = {{x0, y0, u0, v0}, {x1, y0, u1, v0}, {x0, y1, u0, v1},
+					     {x0, y1, u0, v1}, {x1, y0, u1, v0}, {x1, y1, u1, v1}};
+		for (const auto &corner : corners) {
+			gs_texcoord(corner[2], corner[3], 0);
+			gs_vertex2f(corner[0], corner[1]);
+		}
+	}
+
+	void flush()
+	{
+		if (quads) {
+			gs_render_stop(GS_TRIS);
+			++draws;
+		}
+		quads = 0;
+	}
+};
 
 /*
- * The texture a draw takes its pixels from, or null when it is not on the GPU. `offset`, for a
- * chunk, comes back as where the texture sits in the chunk's full rectangle.
+ * The texture a draw takes its pixels from, or null when it is not on the GPU, and `at`, the
+ * rectangle of that texture they are in. `offset`, for a piece, comes back as where that rectangle
+ * sits in the piece's full rows.
  */
-gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoint *offset)
+gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoint *offset, QRect *at)
 {
 	*offset = QPoint();
 
@@ -1642,6 +1905,7 @@ gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoi
 		if (it == data->textures.constEnd())
 			return nullptr;
 		*offset = it->offset;
+		*at = it->at;
 		return it->texture;
 	}
 
@@ -1649,9 +1913,13 @@ gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoi
 		return nullptr;
 
 	const LogoTextures &textures = data->logoTextures.at(source.logo);
-	if (source.kind == DrawSource::Kind::LogoShadow)
-		return textures.shadowShown == source.frame ? textures.shadow : nullptr;
-	return textures.frameShown == source.frame ? textures.frame : nullptr;
+	const bool shadow = source.kind == DrawSource::Kind::LogoShadow;
+	gs_texture_t *texture = shadow ? textures.shadow : textures.frame;
+	if (!texture || (shadow ? textures.shadowShown : textures.frameShown) != source.frame)
+		return nullptr;
+	*at = QRect(0, 0, static_cast<int>(gs_texture_get_width(texture)),
+		    static_cast<int>(gs_texture_get_height(texture)));
+	return texture;
 }
 
 void videoRender(void *raw, gs_effect_t *)
@@ -1734,13 +2002,6 @@ void videoRender(void *raw, gs_effect_t *)
 	}
 	const bool fades = data->document.edgeFadeTop > 0 || data->document.edgeFadeBottom > 0;
 
-	/* The same for every draw in the frame, so set once rather than once a picture. */
-	if (fadeOnParam) {
-		gs_effect_set_float(data->fadeTopParam, static_cast<float>(data->document.edgeFadeTop));
-		gs_effect_set_float(data->fadeBottomParam, static_cast<float>(data->document.edgeFadeBottom));
-		gs_effect_set_float(data->canvasHeightParam, static_cast<float>(canvasHeight));
-	}
-
 	/*
 	 * Premultiplied, because the pictures are -- see RollRenderer::rasterize. It is also what OBS
 	 * itself expects of a source: a straight-alpha blend applied to the alpha channel as well writes
@@ -1750,31 +2011,81 @@ void videoRender(void *raw, gs_effect_t *)
 	gs_blend_state_push();
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
-	while (gs_effect_loop(effect, "Draw")) {
-		for (const DrawItem &item : list) {
+	/* The pictures of one run, each over the ones before it, as they are. Inside an effect loop. */
+	QuadBatch batch{imageParam};
+	const auto drawRun = [&](const DrawRun &run) {
+		for (int index = run.begin; index < run.end; ++index) {
+			const DrawItem &item = list.at(index);
 			QPoint offset;
-			gs_texture_t *texture = textureFor(data, item.source, &offset);
+			QRect at;
+			gs_texture_t *texture = textureFor(data, item.source, &offset, &at);
 			if (!texture)
 				continue;
 
-			/* A chunk's texture is its ink alone; the draw is fitted to the part of the chunk it covers. */
+			/* A piece's picture is its ink alone; the draw is fitted to the part of the piece it covers. */
 			QRectF target = item.target;
 			QRectF source = item.sourceRect;
 			if (item.source.kind == DrawSource::Kind::Chunk &&
-			    !fitToPicture(item, offset,
-					  QSize(static_cast<int>(gs_texture_get_width(texture)),
-						static_cast<int>(gs_texture_get_height(texture))),
-					  &target, &source))
+			    !fitToPicture(item, offset, at.size(), &target, &source))
 				continue;
+			batch.add(texture, target, source.translated(at.topLeft()));
+		}
+		batch.flush();
+	};
+	const auto setShown = [&](double alpha, bool fading) {
+		if (alphaParam)
+			gs_effect_set_float(alphaParam, static_cast<float>(alpha));
+		/* All of them every time: an effect forgets what it was told when a technique ends. */
+		if (fadeOnParam) {
+			gs_effect_set_float(fadeOnParam, fading ? 1.0f : 0.0f);
+			gs_effect_set_float(data->fadeTopParam, static_cast<float>(data->document.edgeFadeTop));
+			gs_effect_set_float(data->fadeBottomParam, static_cast<float>(data->document.edgeFadeBottom));
+			gs_effect_set_float(data->canvasHeightParam, static_cast<float>(canvasHeight));
+		}
+	};
 
-			gs_effect_set_texture(imageParam, texture);
-			if (alphaParam)
-				gs_effect_set_float(alphaParam, static_cast<float>(item.alpha));
-			if (fadeOnParam)
-				gs_effect_set_float(fadeOnParam, fades && item.edgeFade ? 1.0f : 0.0f);
-			drawQuad(texture, target, source);
+	/*
+	 * A roll is drawn piece by piece -- a line, a logo, a panel -- and pieces lie over one another.
+	 * Drawn straight to the frame that is right as long as each is drawn whole. A run that is shown
+	 * at less than full strength, or fades toward the frame's edges, is not: a faded line over a
+	 * faded panel lets the panel through the line. So such a run is put together first, in linear
+	 * light as the frame is, in a float target the size of the canvas, and that is shown faded.
+	 */
+	for (const DrawRun &run : drawRuns(list, fades)) {
+		const DrawItem &first = list.at(run.begin);
+		if (!run.flatten || !alphaParam) {
+			setShown(first.alpha, false);
+			while (gs_effect_loop(effect, "Draw"))
+				drawRun(run);
+			continue;
+		}
+
+		if (!data->scratch)
+			data->scratch = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+		gs_texrender_reset(data->scratch);
+		if (!gs_texrender_begin(data->scratch, static_cast<uint32_t>(canvasWidth),
+					static_cast<uint32_t>(canvasHeight)))
+			continue;
+
+		struct vec4 clear;
+		vec4_zero(&clear);
+		gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
+		gs_ortho(0.0f, static_cast<float>(canvasWidth), 0.0f, static_cast<float>(canvasHeight), -100.0f,
+			 100.0f);
+		setShown(1.0, false);
+		while (gs_effect_loop(effect, "Draw"))
+			drawRun(run);
+		gs_texrender_end(data->scratch);
+
+		gs_texture_t *flattened = gs_texrender_get_texture(data->scratch);
+		setShown(first.alpha, fades && first.edgeFade);
+		while (gs_effect_loop(effect, "Composite")) {
+			batch.add(flattened, QRectF(0, 0, canvasWidth, canvasHeight),
+				  QRectF(0, 0, canvasWidth, canvasHeight));
+			batch.flush();
 		}
 	}
+	data->draws = batch.draws;
 
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(previousSrgb);
@@ -1821,6 +2132,7 @@ bool onPlaybackChanged(obs_properties_t *props, obs_property_t *, obs_data_t *se
 	};
 	setVisible("scroll_speed", !pages && !fit);
 	setVisible("fit_seconds", fit);
+	setVisible("fit_media_source", fit);
 	setVisible("pages_group", pages);
 	/* A fitted roll's pages hold for whatever the fit works out. */
 	setVisible("page_hold", pages && !fit);
@@ -1989,6 +2301,20 @@ obs_properties_t *getProperties(void *raw)
 		obs_properties_add_float(props, "fit_seconds", obs_module_text("FitSeconds"), 1.0, 86400.0, 0.5);
 	obs_property_float_set_suffix(fitSeconds, " s");
 	obs_property_set_long_description(fitSeconds, obs_module_text("FitSeconds.Tip"));
+
+	/* Or the length of a media source, asked of it as it plays, in place of a number typed here. */
+	obs_property_t *fitMedia = obs_properties_add_list(props, "fit_media_source", obs_module_text("FitMediaSource"),
+							   OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(fitMedia, obs_module_text("FitMediaSource.Tip"));
+	obs_property_list_add_string(fitMedia, obs_module_text("FitMediaSource.None"), "");
+	obs_enum_sources(
+		[](void *list, obs_source_t *source) {
+			if (obs_source_get_output_flags(source) & OBS_SOURCE_CONTROLLABLE_MEDIA)
+				obs_property_list_add_string(static_cast<obs_property_t *>(list),
+							     obs_source_get_name(source), obs_source_get_name(source));
+			return true;
+		},
+		fitMedia);
 
 	/* The pages' own settings, shown only for a roll played as pages. */
 	obs_properties_t *pages = obs_properties_create();

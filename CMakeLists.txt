@@ -28,8 +28,15 @@ target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
 
 # Svg is here for the bridge and divider artwork: both are drawn from SVG tiles rather than
 # from glyphs, so QSvgRenderer is part of the render path and not just an icon loader.
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Svg)
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg)
+find_package(
+  Qt6
+  REQUIRED
+  COMPONENTS Core Gui Widgets Svg Network
+)
+target_link_libraries(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Network
+)
 target_compile_options(
   ${CMAKE_PROJECT_NAME}
   PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
@@ -61,6 +68,7 @@ set(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/FontBundle.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/Gradient.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/Gradient.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/model/Schema.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/StyleLibrary.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/model/StyleLibrary.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/AnimatedLogo.cpp"
@@ -79,6 +87,9 @@ set(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/FontResolution.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/QrArt.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/QrArt.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/icons/icons.qrc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/render/Icons.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/render/Icons.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/ImageEffects.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/ImageEffects.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/render/RenderThread.cpp"
@@ -112,6 +123,8 @@ target_sources(
     src/source/RollControl.cpp
     src/source/RollControl.hpp
     src/third-party/obs-websocket-api.h
+    src/util/ListSource.cpp
+    src/util/ListSource.hpp
     src/ui/ActionListEditor.cpp
     src/ui/ActionListEditor.hpp
     src/ui/AddSectionGallery.cpp
@@ -136,6 +149,8 @@ target_sources(
     src/ui/PreviewWidget.hpp
     src/ui/SectionEditor.cpp
     src/ui/SectionEditor.hpp
+    src/ui/SectionTreeModel.cpp
+    src/ui/SectionTreeModel.hpp
     src/ui/StyleControls.cpp
     src/ui/StyleControls.hpp
     src/ui/StyleLibraryDialog.cpp

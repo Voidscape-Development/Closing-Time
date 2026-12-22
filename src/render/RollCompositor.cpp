@@ -207,8 +207,9 @@ namespace {
  * panel's outset, is drawn as it is in the scrolling roll, and nothing from another page is drawn.
  */
 void emitPage(DrawList *list, const RollLayout &layout, const RollFrame &frame, const PageFrame &page,
-	      const ComposeView &view)
+	      const ComposeView &view, int group)
 {
+	const int first = list->size();
 	const auto onPage = [&page](double stripY) {
 		return stripY >= page.top && stripY < page.bottom;
 	};
@@ -244,6 +245,9 @@ void emitPage(DrawList *list, const RollLayout &layout, const RollFrame &frame, 
 					 true);
 		}
 	}
+	/* A page and everything on it comes and goes as one. */
+	for (int index = first; index < list->size(); ++index)
+		(*list)[index].group = group;
 }
 
 } // namespace
@@ -256,8 +260,8 @@ DrawList composeFrame(const RollLayout &layout, const RollFrame &frame, const Co
 
 	/* A roll played as pages, looked at as the canvas: the pages on show, oldest first. */
 	if (frame.paged && view.blocks == ComposeView::Blocks::Timeline) {
-		for (const PageFrame &page : frame.pages)
-			emitPage(&list, layout, frame, page, view);
+		for (int page = 0; page < frame.pages.size(); ++page)
+			emitPage(&list, layout, frame, frame.pages.at(page), view, page);
 		return list;
 	}
 
@@ -352,11 +356,27 @@ QImage logoImage(const RollLayout &layout, const DrawSource &source)
 	return QImage();
 }
 
-void paintDrawList(QPainter &painter, const DrawList &list, const DrawImageLookup &image, QPointF origin)
+QVector<DrawRun> drawRuns(const DrawList &list, bool fades)
 {
-	const double opacity = painter.opacity();
+	QVector<DrawRun> runs;
+	for (int index = 0; index < list.size(); ++index) {
+		const DrawItem &item = list.at(index);
+		const DrawItem *before = index > 0 ? &list.at(index - 1) : nullptr;
+		if (!before || before->group != item.group || before->alpha != item.alpha ||
+		    before->edgeFade != item.edgeFade)
+			runs.append(DrawRun{index, index, item.alpha < 1.0 || (fades && item.edgeFade)});
+		runs.last().end = index + 1;
+	}
+	return runs;
+}
 
-	for (const DrawItem &item : list) {
+namespace {
+
+/* Draws [begin, end) of the list as it is, each picture over the ones before it. */
+void paintRun(QPainter &painter, const DrawList &list, const DrawRun &run, const DrawImageLookup &image, QPointF origin)
+{
+	for (int index = run.begin; index < run.end; ++index) {
+		const DrawItem &item = list.at(index);
 		const QImage picture = image(item.source);
 		if (picture.isNull())
 			continue;
@@ -366,54 +386,63 @@ void paintDrawList(QPainter &painter, const DrawList &list, const DrawImageLooku
 		if (item.source.kind == DrawSource::Kind::Chunk &&
 		    !fitToPicture(item, picture.offset(), picture.size(), &target, &source))
 			continue;
-
-		painter.setOpacity(opacity * item.alpha);
 		painter.drawImage(target.translated(origin), picture, source);
 	}
-
-	painter.setOpacity(opacity);
 }
 
-void paintDrawListFaded(QPainter &painter, const DrawList &list, const DrawImageLookup &image, const ComposeView &view,
-			const QRect &area, QPointF origin)
+void paintRuns(QPainter &painter, const DrawList &list, const DrawImageLookup &image, const ComposeView *view,
+	       QPointF origin)
 {
-	if (!view.fades() || area.isEmpty()) {
-		paintDrawList(painter, list, image, origin);
-		return;
-	}
+	const double opacity = painter.opacity();
+	for (const DrawRun &run : drawRuns(list, view && view->fades())) {
+		if (!run.flatten) {
+			paintRun(painter, list, run, image, origin);
+			continue;
+		}
 
-	/* The fade as a mask over `area`, built once: a column of alpha, stretched across. */
-	QImage mask(1, area.height(), QImage::Format_ARGB32_Premultiplied);
-	for (int row = 0; row < area.height(); ++row) {
-		const int alpha = qRound(255.0 * edgeFadeAt(view, area.top() + row + 0.5));
-		mask.setPixel(0, row, qRgba(alpha, alpha, alpha, alpha));
-	}
+		/* Put together in a buffer over the rows it covers, then shown at its strength. */
+		QRectF covered;
+		for (int index = run.begin; index < run.end; ++index)
+			covered |= list.at(index).target;
+		const QRect area = covered.toAlignedRect();
+		if (area.isEmpty())
+			continue;
 
-	/* Runs of draws that fade and runs that do not, in order. */
-	int start = 0;
-	while (start < list.size()) {
-		const bool fading = list.at(start).edgeFade;
-		int end = start;
-		while (end < list.size() && list.at(end).edgeFade == fading)
-			++end;
+		QImage buffer(area.size(), QImage::Format_ARGB32_Premultiplied);
+		buffer.fill(Qt::transparent);
+		{
+			QPainter inner(&buffer);
+			inner.setRenderHints(painter.renderHints());
+			paintRun(inner, list, run, image, -QPointF(area.topLeft()));
 
-		const DrawList run(list.cbegin() + start, list.cbegin() + end);
-		if (!fading) {
-			paintDrawList(painter, run, image, origin);
-		} else {
-			QImage buffer(area.size(), QImage::Format_ARGB32_Premultiplied);
-			buffer.fill(Qt::transparent);
-			{
-				QPainter inner(&buffer);
-				inner.setRenderHints(painter.renderHints());
-				paintDrawList(inner, run, image, -QPointF(area.topLeft()));
+			if (view && view->fades() && list.at(run.begin).edgeFade) {
+				/* The fade as a mask: a column of alpha, stretched across. */
+				QImage mask(1, area.height(), QImage::Format_ARGB32_Premultiplied);
+				for (int row = 0; row < area.height(); ++row) {
+					const int alpha = qRound(255.0 * edgeFadeAt(*view, area.top() + row + 0.5));
+					mask.setPixel(0, row, qRgba(alpha, alpha, alpha, alpha));
+				}
 				inner.setCompositionMode(QPainter::CompositionMode_DestinationIn);
 				inner.drawImage(QRect(QPoint(0, 0), area.size()), mask);
 			}
-			painter.drawImage(QPointF(area.topLeft()) + origin, buffer);
 		}
-		start = end;
+		painter.setOpacity(opacity * list.at(run.begin).alpha);
+		painter.drawImage(QPointF(area.topLeft()) + origin, buffer);
+		painter.setOpacity(opacity);
 	}
+}
+
+} // namespace
+
+void paintDrawList(QPainter &painter, const DrawList &list, const DrawImageLookup &image, QPointF origin)
+{
+	paintRuns(painter, list, image, nullptr, origin);
+}
+
+void paintDrawListFaded(QPainter &painter, const DrawList &list, const DrawImageLookup &image, const ComposeView &view,
+			const QRect &, QPointF origin)
+{
+	paintRuns(painter, list, image, &view, origin);
 }
 
 QImage RasterCache::find(quint64 key)

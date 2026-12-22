@@ -22,7 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <QDialog>
 #include <QHash>
-#include <QListWidget>
+#include <QTreeView>
 #include <QVector>
 
 #include <atomic>
@@ -31,6 +31,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "model/CreditsModel.hpp"
 #include "render/RollRenderer.hpp"
 #include "render/RollTimeline.hpp"
+#include "ui/SectionTreeModel.hpp"
 
 #include <QElapsedTimer>
 
@@ -40,6 +41,7 @@ class QLabel;
 class QLineEdit;
 class QMenu;
 class QPushButton;
+class QSortFilterProxyModel;
 class QSplitter;
 class QTimer;
 class QToolButton;
@@ -54,38 +56,23 @@ class TimelineScrubber;
 class UndoToast;
 
 /*
- * The section list, with drag-and-drop reordering.
+ * The section list: the roll's sections as a tree, with what a container holds under it.
  *
- * The drop is reported rather than carried out. The dialog owns the section order, and
- * letting the view rearrange its own items too would leave two orders to keep in step --
- * so the view stays a pure display of whatever the document currently says.
+ * Folding, and dragging a section to another place or into another container, are the tree's
+ * own and the model's. What is left for the view is the one click neither knows about.
  */
-class SectionListWidget : public QListWidget {
+class SectionTreeView : public QTreeView {
 	Q_OBJECT
 
 public:
-	explicit SectionListWidget(QWidget *parent = nullptr);
+	explicit SectionTreeView(QWidget *parent = nullptr);
 
 signals:
-	/* `to` is where the dragged row lands, counted after it has been lifted out. */
-	void rowMoved(int from, int to);
-
-	/*
-	 * A click on the fold arrow of a sticky block's row. Which rows carry one is the dialog's
-	 * business and is marked on the item itself, so the list needs to know nothing about what a
-	 * section is to keep the click off the selection and out of a drag.
-	 */
-	void blockFoldToggled(int row);
-
 	/* A click on a row's eye: show the section in the roll, or hide it. */
-	void visibilityToggled(int row);
-
-	/* A row's name was edited in place. Empty means "name it after what it holds". */
-	void renamed(int row, const QString &name);
+	void visibilityToggled(const QModelIndex &index);
 
 protected:
 	void mousePressEvent(QMouseEvent *event) override;
-	void dropEvent(QDropEvent *event) override;
 };
 
 /*
@@ -155,7 +142,11 @@ private:
 	void loadFromSource();
 	void writeToSource();
 
-	void refreshSectionList(int selectRow);
+	/*
+	 * Has the list read the document's sections again, and selects `select` -- or, where that no
+	 * longer names anything, the nearest thing to it that does.
+	 */
+	void refreshSectionList(SectionPath select);
 	void onSelectionChanged();
 	void onSectionEdited();
 
@@ -173,13 +164,12 @@ private:
 	void moveSection(int delta);
 	/* Starts a rename in the list, on the selected row. */
 	void renameSelected();
-	void renameRow(int row, const QString &name);
-	void toggleRowVisibility(int row);
+	void renameSection(const SectionPath &path, const QString &name);
+	void toggleSectionVisibility(const SectionPath &path);
 	/* The right-click menu on a row, and the same actions behind the list's ⋯ button. */
 	void showSectionMenu(const QPoint &position);
 	/* Replaces the roll's sections with one of the built-in starting points; undoable. */
 	void startFromTemplate(int index);
-	void moveSectionTo(int from, int to);
 
 	/* Style presets live on the document, so the editors route their edits through here. */
 	void savePreset(const QString &name, const TextStyle &style);
@@ -208,13 +198,15 @@ private:
 	 */
 	bool shouldEditLinkedPreset(const QString &name, QHash<QString, bool> *choices);
 
-	/* Hides the rows the filter leaves out, and the children of folded blocks. */
-	void applyRowVisibility();
+	/* Opens and folds the list's containers as the document has them, or opens them all for a filter. */
+	void syncFolds();
 
 	/* Opens the library manager on this document. */
 	void openStyleLibrary();
 	/* The font window: what this roll carries, and what stands in for what it cannot. */
 	void openFonts();
+	void openVariables();
+	void openEndingActions();
 
 	/*
 	 * Writes the pending edits to a linked preset out to the library file.
@@ -291,7 +283,11 @@ private:
 		bool bundleFonts = true;
 		QVector<BundledFont> bundledFonts;
 		QVector<FontSubstitution> fontSubstitutions;
-		int currentIndex = -1;
+		/* The roll-wide settings the Roll menu edits: its variables, markup and further ending actions. */
+		bool markup = true;
+		QVector<Variable> variables;
+		QVector<EndingActionConfig> endingActions;
+		SectionPath current;
 	};
 
 	DocumentSnapshot snapshot() const;
@@ -359,53 +355,22 @@ private:
 
 	Document document;
 
-	/*
-	 * Where a section lives, now that the list is not flat: a sticky block holds sections of its
-	 * own and shows them indented under it.
-	 *
-	 * A path rather than an index because the row a user has selected may be a child, and every
-	 * operation on it -- edit, duplicate, delete, move -- has to act on the container it really
-	 * belongs to rather than on the top-level list it merely appears in.
-	 */
-	struct SectionPath {
-		/* Index of the sticky block holding it, or -1 when the section is top-level. */
-		int parent = -1;
-		int index = -1;
-
-		bool isValid() const { return index >= 0; }
-	};
-
-	/* Writes what a row shows -- its name, kind, detail line, fold and visibility -- onto its item. */
-	void fillRowItem(QListWidgetItem *item, const SectionPath &path, const Section &section) const;
-
-	/* Folds a sticky block's children away in the list, and back. View state only; see Section. */
-	void toggleBlockFold(int row);
-
 	/* The section a path names, or null when the path does not resolve. */
-	Section *sectionAt(const SectionPath &path);
-	const Section *sectionAt(const SectionPath &path) const;
+	Section *sectionAt(const SectionPath &path) { return closingtime::sectionAt(document, path); }
+	const Section *sectionAt(const SectionPath &path) const { return closingtime::sectionAt(document, path); }
 
-	/* The path each row of the list stands for, in visual order. */
-	QVector<SectionPath> pathsInOrder() const;
+	/* A path as the row the list shows it on, and back. The one place the filter is seen through. */
+	QModelIndex rowFor(const SectionPath &path) const;
+	SectionPath pathFor(const QModelIndex &row) const;
 
-	/* The row a path is drawn on, or -1 when it is not on screen. */
-	int rowOf(const SectionPath &path) const;
-
-	/* Inserts `section` into the container `path` names, at `path.index`. Returns where it went. */
-	SectionPath insertSection(const SectionPath &path, const Section &section);
-
-	/* Takes the section out of its container. */
-	void removeSectionAt(const SectionPath &path);
+	/* Has the list draw a section's row again, after something it shows has changed. */
+	void sectionChanged(const SectionPath &path);
 
 	/* Which section the preview should highlight for a path: a child highlights its own block. */
-	int highlightFor(const SectionPath &path) const;
 	/* Outlines the selection in the preview, with its name on the outline. */
 	void highlightCurrentSection();
 
-	int currentRow = -1;
 	SectionPath currentPath;
-	/* Rebuilt by refreshSectionList, so a row can be turned back into a path. */
-	QVector<SectionPath> rowPaths;
 
 	/*
 	 * Private to this dialog: the source keeps its own cache. Shared ownership because a
@@ -423,6 +388,17 @@ private:
 
 	QVector<DocumentSnapshot> undoStack;
 	QVector<DocumentSnapshot> redoStack;
+
+	/*
+	 * What a roll's window knew how to undo when it was last closed, kept for as long as OBS runs and
+	 * handed to the next window opened on the same roll -- if the roll is still what that window
+	 * left behind. Keyed by the source's UUID, which a rename does not change.
+	 */
+	struct UndoHistory {
+		QVector<Section> sections;
+		QVector<DocumentSnapshot> undo, redo;
+	};
+	static inline QHash<QString, UndoHistory> undoHistories;
 	bool editBurstOpen = false;
 
 	/*
@@ -437,7 +413,10 @@ private:
 	RollLayoutPtr shownLayout;
 
 	QSplitter *splitter = nullptr;
-	SectionListWidget *sectionList = nullptr;
+	SectionTreeView *sectionList = nullptr;
+	SectionTreeModel *sectionModel = nullptr;
+	/* Between the two, leaving out what the filter box does not find. */
+	QSortFilterProxyModel *sectionFilter = nullptr;
 	QWidget *listPane = nullptr;
 	QLabel *sectionsLabel = nullptr;
 	QLineEdit *filterEdit = nullptr;

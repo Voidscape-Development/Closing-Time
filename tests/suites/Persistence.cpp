@@ -282,7 +282,7 @@ void compare(const Section &loaded, const Section &original)
 
 	checkEq(static_cast<int>(loaded.children.size()), static_cast<int>(original.children.size()), "child count");
 	if (!loaded.children.empty() && !original.children.empty()) {
-		check(loaded.children.front().type == original.children.front().type, "a child keeps its type");
+		check(loaded.children.front().type() == original.children.front().type(), "a child keeps its type");
 		checkEq(loaded.children.front().text, original.children.front().text, "and its content");
 	}
 	check(loaded.visible == original.visible, "visible");
@@ -317,7 +317,7 @@ CT_SUITE(persistence_obs_data, "Every section field surviving the obs_data round
 		Section loaded;
 		loaded.load(data);
 
-		check(loaded.type == type, "type");
+		check(loaded.type() == type, "type");
 		compare(loaded, original);
 	}
 }
@@ -335,8 +335,8 @@ CT_SUITE(persistence_json, "The designer's JSON export reloading what it wrote")
 	checkEq(restored.sections.size(), document.sections.size(), "every section survives");
 
 	for (int i = 0; i < std::min(restored.sections.size(), document.sections.size()); ++i) {
-		const Context context(QString::fromUtf8(sectionTypeId(document.sections.at(i).type)));
-		check(restored.sections.at(i).type == document.sections.at(i).type, "type");
+		const Context context(QString::fromUtf8(sectionTypeId(document.sections.at(i).type())));
+		check(restored.sections.at(i).type() == document.sections.at(i).type(), "type");
 		compare(restored.sections.at(i), document.sections.at(i));
 	}
 
@@ -357,7 +357,7 @@ CT_SUITE(persistence_legacy, "Documents written before a field existed, and stor
 	Section legacy;
 	legacy.load(bare);
 
-	check(legacy.type == SectionType::Title, "an old section still loads");
+	check(legacy.type() == SectionType::Title, "an old section still loads");
 	check(legacy.secondaryText.isEmpty(), "no stored subtitle means no subtitle");
 	checkEq(legacy.subtitleGap, 4, "subtitleGap falls back to its documented default");
 	check(legacy.logoPlacement == LogoPlacement::Edge,

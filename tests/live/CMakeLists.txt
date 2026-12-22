@@ -29,7 +29,7 @@ target_include_directories(closing-time-live-tests PRIVATE "${CMAKE_SOURCE_DIR}/
 
 target_link_libraries(
   closing-time-live-tests
-  PRIVATE OBS::libobs OBS::obs-frontend-api Qt6::Core Qt6::Gui Qt6::Svg Qt6::Widgets Qt6::Test X11::X11
+  PRIVATE OBS::libobs OBS::obs-frontend-api Qt6::Core Qt6::Gui Qt6::Svg Qt6::Widgets Qt6::Network Qt6::Test X11::X11
 )
 
 if(TARGET plugin-support)

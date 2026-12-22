@@ -49,6 +49,8 @@ QBrush textFillBrush(const TextStyle &style, const QRectF &box);
  * are only ever touched from a render job, and render jobs run one at a time, so a cache
  * has a single user without needing a lock to say so.
  */
+struct LayoutNode;
+
 class LogoCache {
 public:
 	/*
@@ -174,6 +176,16 @@ struct StickyBlockPlacement {
 	QImage image;
 	/* The layer the block's picture is, in RollLayout::layers. */
 	int layer = -1;
+	/* The block itself, in the layout's own document: it may sit inside a group, a row or a block. */
+	const Section *source = nullptr;
+	/* Where it is in the layout's tree, and how far the tree has moved it from where it was laid out. */
+	const LayoutNode *node = nullptr;
+	QPointF shift;
+	/* The block this one sits inside and rides with -- an index into RollLayout::blocks -- or -1. */
+	int parent = -1;
+	/* The part of the canvas its children are laid out in. */
+	int frameX = 0;
+	int frameWidth = 0;
 
 	/* Everything about how it pins, copied off the section so the compositor reads no model. */
 	StickyEntrance entrance = StickyEntrance::WithRoll;
@@ -324,6 +336,8 @@ struct LayoutBox {
 	/* Index into Document::sections, so the overlay can pick the selected section out. */
 	int section = -1;
 	QRectF rect;
+	/* The section the box belongs to, by its index at every level: `section` first, then into children. */
+	QVector<int> path;
 };
 
 using LayoutBoxes = QVector<LayoutBox>;
@@ -372,6 +386,24 @@ struct LayerReveal {
 	QPair<double, double> drawnSpan(double progress) const;
 };
 
+/*
+ * One piece of a layer's picture: what a single leaf of the layout tree paints -- a line of text, a
+ * logo, a panel -- or, for a leaf taller than a chunk may be, one band of it. Pieces are what is
+ * rasterized, cached and uploaded, and a layer is drawn by drawing its pieces in order.
+ *
+ * A piece's key says what it looks like and nothing about where it is, so a name that an edit moved
+ * down the roll is still the same picture, and two lines that read the same are one.
+ */
+struct RollPiece {
+	/* Its rows, relative to the layer's picture top. Pieces overlap wherever what they paint does. */
+	int top = 0;
+	int height = 0;
+	quint64 key = 0;
+	/* What paints it, and how far the tree moved that from where it was laid out. */
+	const LayoutNode *node = nullptr;
+	QPointF shift;
+};
+
 struct RollLayer {
 	enum class Kind {
 		/* A top-level section. Its origin is the top of the strip; it scrolls with the roll. */
@@ -406,12 +438,10 @@ struct RollLayer {
 	 */
 	quint64 key = 0;
 
-	/*
-	 * The height of every row of the section's list, as the layout measured them, so that painting
-	 * one chunk of a long list skips the rows it cannot see without laying each of them out again.
-	 * Null for a section with no list.
-	 */
-	std::shared_ptr<const QVector<int>> rowHeights;
+	/* What the picture is painted from: the section's node in RollLayout::tree, or a block's. */
+	const LayoutNode *node = nullptr;
+	/* The picture, piece by piece, back to front. A chunk is a piece: `chunk` indexes this. */
+	QVector<RollPiece> pieces;
 
 	/*
 	 * A divider that draws itself on. Not part of `key`: the pixels are the same picture either way,
@@ -463,6 +493,8 @@ struct RollSpan {
 struct RollLayout {
 	/* The document as it was laid out, with its fonts resolved. Rasterizing reads it. */
 	std::shared_ptr<const Document> document;
+	/* Everything the layout placed, once: what is painted, outlined and hit-tested is read from here. */
+	std::shared_ptr<const LayoutNode> tree;
 	int width = 0;
 	/* The strip's height: every section and both leads. */
 	int height = 0;

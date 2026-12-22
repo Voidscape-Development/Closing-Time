@@ -33,8 +33,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "model/BridgeArt.hpp"
 #include "model/DividerArt.hpp"
 #include "model/EndingAction.hpp"
+#include "util/CsvParser.hpp"
 #include "model/FontBundle.hpp"
 #include "model/Gradient.hpp"
+#include "model/Schema.hpp"
 
 namespace closingtime {
 
@@ -109,6 +111,15 @@ enum class SectionType {
 	 * that scrolls -- so a roll can be built once and played either way.
 	 */
 	PageBreak,
+	/*
+	 * A folder: a run of sections laid out one under the next inside the group's own box, hidden,
+	 * folded and kept on one page together. See `Section::children`.
+	 */
+	Group,
+	/* Sections set side by side, each in a share of the row's width. See `Section::cellAlign`. */
+	Row,
+	/* Rows of cells under an optional header row, in columns of their own width and alignment. */
+	Table,
 };
 
 const char *sectionTypeId(SectionType type);
@@ -120,27 +131,139 @@ const char *sectionTypeName(SectionType type);
 /* Every section type in the order the designer's "add section" menu should list them. */
 const QVector<SectionType> &allSectionTypes();
 
-/* True when the type renders text through a TextStyle at all. LogoTitle/LogoHeader do not. */
-bool sectionUsesText(SectionType type);
-/* True when the type places one or more logo images. */
-bool sectionUsesLogos(SectionType type);
-/* True when the type holds a list of entries rather than a single line. */
-bool sectionUsesEntries(SectionType type);
-/* True when the type spreads its entries over a configurable number of columns. */
-bool sectionUsesColumns(SectionType type);
 /*
- * True when the type stacks a subtitle under a title -- under each entry's title for the list
- * shapes, under the section's own for the single-heading ones. Either way it is what says that
- * `subtitleGap` and `subtitleFirst` have something to act on.
+ * What a list holds, which with a column count is the whole of what tells the list types apart:
+ * single lines, title/subtitle pairs, logos, stacks of up to four lines, cards (a picture over a
+ * pair), and lines each led by an icon.
  */
-bool sectionUsesSubtitles(SectionType type);
+enum class SectionListContent { Text, Pairs, Logos, Stacks, Cards, Icons };
+
+/* The handful of things a section can be. */
+enum class SectionKind {
+	Heading,
+	List,
+	Bridged,
+	Paragraph,
+	Table,
+	QrCode,
+	Divider,
+	Spacer,
+	Sticky,
+	Group,
+	Row,
+	Action,
+	PageBreak,
+};
+
+/* Whether a heading carries a logo: none, one beside its text, or the logo as the heading itself. */
+enum class SectionLogo { None, Beside, Only };
+
 /*
- * True when the type carries two texts rather than one, whatever it does with them -- the two
- * sides of a bridged row, or a title and the subtitle under it. This is what decides that the
- * entry table has a second column, that a single heading has a subtitle field beside its text,
- * and that the secondary style is worth offering at all.
+ * What a section is made of.
+ *
+ * The thirty-odd section types are not thirty different things: they are a heading, a list and a
+ * few singular kinds, crossed with whether a subtitle is stacked under the heading, whether a logo
+ * sits beside it, what the list holds and whether it runs over columns. A section stores those
+ * answers, and everything that lays one out, edits one or asks what it uses reads them here. A
+ * SectionType is a *name* for one combination -- what the gallery offers, what a file says, what
+ * the default styling is keyed on -- and `shapeOf` and `typeOf` go between the two.
+ *
+ * Two shapes are equal when they are the same type: a switch that means nothing to a kind -- a
+ * list's `subtitle` -- is not a difference.
  */
-bool sectionUsesSecondaryText(SectionType type);
+struct SectionShape {
+	SectionKind kind = SectionKind::Heading;
+	/* Headings: the larger of the two default sizes, a second line under it, and a logo. */
+	bool title = true;
+	bool subtitle = false;
+	SectionLogo logo = SectionLogo::None;
+	/* Lists: what an entry is, and whether they run over `Section::columns` columns. */
+	SectionListContent content = SectionListContent::Text;
+	bool multiColumn = false;
+
+	bool isHeading() const { return kind == SectionKind::Heading; }
+	bool isList() const { return kind == SectionKind::List; }
+	bool holds(SectionListContent what) const { return isList() && content == what; }
+
+	/* Renders text through a TextStyle at all; a logo standing as the heading, or a list of logos, does not. */
+	bool usesText() const;
+	/* Places one or more logo images. */
+	bool usesLogos() const;
+	/* Holds a list of entries rather than a single line. */
+	bool usesEntries() const { return isList() || kind == SectionKind::Bridged || kind == SectionKind::Table; }
+	/* Spreads its entries over a configurable number of columns. */
+	bool usesColumns() const { return isList() && multiColumn; }
+	/*
+	 * Stacks a subtitle under a title -- under each entry's for a list, under the section's own for
+	 * a heading. It is what says that `subtitleGap` and `subtitleFirst` have something to act on.
+	 */
+	bool usesSubtitles() const;
+	/*
+	 * Carries two texts rather than one, whatever it does with them -- the two sides of a bridged
+	 * row, or a title and the subtitle under it.
+	 */
+	bool usesSecondaryText() const { return kind == SectionKind::Bridged || usesSubtitles(); }
+	/* Holds whole sections in `Section::children`: a sticky block, a group, a row. */
+	bool holdsSections() const
+	{
+		return kind == SectionKind::Sticky || kind == SectionKind::Group || kind == SectionKind::Row;
+	}
+	/* A marker: no height, no picture. */
+	bool isMarker() const { return kind == SectionKind::Action || kind == SectionKind::PageBreak; }
+	bool stacksLines() const { return holds(SectionListContent::Stacks); }
+	bool usesCards() const { return holds(SectionListContent::Cards); }
+	bool usesIcons() const { return holds(SectionListContent::Icons); }
+
+	bool operator==(const SectionShape &other) const;
+};
+
+/* The shape a type names, and the type that names a shape. */
+SectionShape shapeOf(SectionType type);
+SectionType typeOf(const SectionShape &shape);
+/* The type a picker offers for the shape: the heading or list it is, with every switch off. */
+SectionType baseTypeOf(const SectionShape &shape);
+
+/* The same questions asked of a type by name. */
+inline bool sectionUsesText(SectionType type)
+{
+	return shapeOf(type).usesText();
+}
+inline bool sectionUsesLogos(SectionType type)
+{
+	return shapeOf(type).usesLogos();
+}
+inline bool sectionUsesEntries(SectionType type)
+{
+	return shapeOf(type).usesEntries();
+}
+inline bool sectionUsesColumns(SectionType type)
+{
+	return shapeOf(type).usesColumns();
+}
+inline bool sectionUsesSubtitles(SectionType type)
+{
+	return shapeOf(type).usesSubtitles();
+}
+inline bool sectionUsesSecondaryText(SectionType type)
+{
+	return shapeOf(type).usesSecondaryText();
+}
+inline bool sectionHoldsSections(SectionType type)
+{
+	return shapeOf(type).holdsSections();
+}
+inline bool sectionStacksLines(SectionType type)
+{
+	return shapeOf(type).stacksLines();
+}
+inline bool sectionUsesCards(SectionType type)
+{
+	return shapeOf(type).usesCards();
+}
+inline bool sectionUsesIcons(SectionType type)
+{
+	return shapeOf(type).usesIcons();
+}
 
 /*
  * Which background slots a section of this type actually draws anything behind, in the order the
@@ -155,19 +278,9 @@ bool sectionUsesSecondaryText(SectionType type);
  */
 QVector<BackgroundSlot> backgroundSlotsFor(SectionType type);
 
-/*
- * What a list holds, which with a column count is the whole of what tells the list types apart:
- * single lines, title/subtitle pairs, logos, stacks of up to four lines, cards (a picture over a
- * pair), and lines each led by an icon.
- */
-enum class SectionListContent { Text, Pairs, Logos, Stacks, Cards, Icons };
-
-/* True for the two Stacked list types, whose entries are up to four lines rather than a pair. */
-bool sectionStacksLines(SectionType type);
-/* True for the two Card list types, whose entries are a picture with a pair of lines under it. */
-bool sectionUsesCards(SectionType type);
-/* True for the two Icon list types, whose entries are a line of text led by a small picture. */
-bool sectionUsesIcons(SectionType type);
+/* The most columns a Table may have, and how deep sections may nest. Counts read off a file. */
+constexpr int kMaxTableColumns = 12;
+constexpr int kMaxSectionDepth = 8;
 
 /* How many lines one entry of a Stacked list can hold. */
 constexpr int kStackLines = 4;
@@ -216,35 +329,6 @@ QrEyeShape qrEyeShapeFromId(const char *id, QrEyeShape fallback = QrEyeShape::Sq
  * the code failing to draw at all.
  */
 int qrCapacityBytes(QrErrorCorrection level);
-
-/*
- * A section type taken apart into the handful of plain answers it stands for.
- *
- * The nineteen shapes of heading and list are not nineteen different things: they are two
- * headings, a list and a bridged row, crossed with whether a subtitle is stacked under it, whether
- * a logo sits beside it, what a list holds, and how many columns it runs over. A picker that
- * offers all of them at once asks one hard question where this asks three easy ones.
- *
- * It lives here rather than in the designer because it is a property of the type table -- the
- * *editor's* decision is which base types to offer -- and because a mapping that has to be exactly
- * reversible is worth a test that can be written without a window on screen.
- */
-struct SectionTypeSwitches {
-	SectionType base = SectionType::Title;
-	/* Headings only. */
-	bool subtitle = false;
-	bool logo = false;
-	bool logoOnly = false;
-	/* Lists only. */
-	SectionListContent content = SectionListContent::Text;
-	bool multiColumn = false;
-};
-
-/* The base type and the switches a type stands for. */
-SectionTypeSwitches decomposeSectionType(SectionType type);
-
-/* And back again: `composeSectionType(decomposeSectionType(t)) == t` for every type. */
-SectionType composeSectionType(const SectionTypeSwitches &switches);
 
 /*
  * Which part of a sticky block is pinned, and to what.
@@ -348,6 +432,94 @@ enum class PageTransition { Cut, Fade, Crossfade, Slide };
 
 const char *pageTransitionId(PageTransition transition);
 PageTransition pageTransitionFromId(const char *id, PageTransition fallback = PageTransition::Fade);
+
+/* How a list's entries are ordered when the roll is laid out. The entries themselves are never moved. */
+enum class EntrySort { None, Ascending, Descending };
+/* What they are ordered by: the first text, its last word (a surname), or the second text. */
+enum class EntrySortKey { Text, LastWord, Secondary };
+
+const char *entrySortId(EntrySort sort);
+EntrySort entrySortFromId(const char *id, EntrySort fallback = EntrySort::None);
+const char *entrySortKeyId(EntrySortKey key);
+EntrySortKey entrySortKeyFromId(const char *id, EntrySortKey fallback = EntrySortKey::Text);
+
+/*
+ * When a section is in the roll at all.
+ *
+ *   HasContent    - only when it has something to show: text, or a list with an entry in it. A group,
+ *                   row or block is judged by the lists inside it, so a heading over an empty list
+ *                   goes with the list.
+ *   VariableSet   - only when `conditionVariable` has a value.
+ *   VariableEmpty - only when it has none.
+ */
+enum class SectionCondition { Always, HasContent, VariableSet, VariableEmpty };
+
+const char *sectionConditionId(SectionCondition condition);
+SectionCondition sectionConditionFromId(const char *id, SectionCondition fallback = SectionCondition::Always);
+
+/* How a style sets the case of its text. Drawing only: the text itself is left as typed. */
+enum class TextCase { Mixed, Upper, Lower, Title, SmallCaps };
+
+const char *textCaseId(TextCase textCase);
+TextCase textCaseFromId(const char *id, TextCase fallback = TextCase::Mixed);
+
+/* A named value text can refer to as `{name}`. */
+struct Variable {
+	QString name;
+	QString value;
+
+	bool operator==(const Variable &other) const = default;
+};
+
+/*
+ * One stretch of a text set apart from the rest: bold, italic, or -- over the single placeholder
+ * character that holds its place -- a built-in icon drawn in the line.
+ */
+struct TextRun {
+	int start = 0;
+	int length = 0;
+	bool bold = false;
+	bool italic = false;
+	QString icon;
+
+	bool operator==(const TextRun &other) const = default;
+};
+
+/*
+ * A text as it is set: what it reads as, and the runs laid over it. This is what markup means, and
+ * the only thing the renderer is given -- how a run was typed stays in the model.
+ */
+struct RichText {
+	QString text;
+	QVector<TextRun> runs;
+
+	/* The words alone, with the icons' placeholders taken out: for sorting and for comparing. */
+	QString plain() const;
+};
+
+/* What a built-in icon is called as a logo path: `icon:twitch`. */
+inline const QString kIconScheme = QStringLiteral("icon:");
+
+/*
+ * Markup is `**bold**`, `*italic*` and `{icon:name}`, with a backslash keeping the `\\`, `{` or `*`
+ * after it literal. A star with a space on the wrong side is a star, and emphasis never closed was
+ * never emphasis.
+ */
+RichText parseMarkup(const QString &markup);
+
+/* `text` written so that markup reads it back as exactly itself. */
+QString escapeMarkup(const QString &text);
+
+/*
+ * `text` with each `{name}` replaced by the variable's value; an unknown name is left as typed.
+ * With `asMarkup` the result is still markup, and a value is escaped so that it reads as itself
+ * whatever it holds; without, escapes are resolved and the result is plain text.
+ */
+QString expandVariables(const QString &text, const QVector<Variable> &variables, bool asMarkup = true);
+
+/* A roll's custom variables as its settings hold them, for a caller that wants nothing else of it. */
+QVector<Variable> loadVariables(obs_data_t *settings);
+void saveVariables(obs_data_t *settings, const QVector<Variable> &variables);
 
 enum class HAlign { Left, Center, Right };
 
@@ -535,6 +707,14 @@ struct TextStyle {
 	HAlign align = HAlign::Center;
 	/* Extra space between lines, as a multiplier of the font's natural line height. */
 	double lineSpacing = 1.0;
+	/* Extra space between letters, in pixels; negative tightens. */
+	double letterSpacing = 0.0;
+	TextCase textCase = TextCase::Mixed;
+	/*
+	 * Set a line too long for its column smaller, down to half size, rather than wrapping it. A
+	 * long name in a narrow column stays one line; text with line breaks of its own is left alone.
+	 */
+	bool shrinkToFit = false;
 
 	TextFill fill = TextFill::Solid;
 	GradientSpec gradient;
@@ -560,7 +740,9 @@ struct TextStyle {
 		       bold == other.bold && italic == other.italic && underline == other.underline &&
 		       strikeOut == other.strikeOut && color == other.color && align == other.align &&
 		       qFuzzyCompare(lineSpacing + 1.0, other.lineSpacing + 1.0) && fill == other.fill &&
-		       gradient == other.gradient && outline == other.outline && shadow == other.shadow;
+		       gradient == other.gradient && outline == other.outline && shadow == other.shadow &&
+		       qFuzzyCompare(letterSpacing + 1.0, other.letterSpacing + 1.0) && textCase == other.textCase &&
+		       shrinkToFit == other.shrinkToFit;
 	}
 	bool operator!=(const TextStyle &other) const { return !(*this == other); }
 
@@ -667,6 +849,8 @@ struct LogoRef {
 	LogoPlayback playback;
 
 	bool isEmpty() const { return path.isEmpty(); }
+	/* True when the path names a built-in icon, which is drawn in the ink of the text beside it. */
+	bool isIcon() const { return path.startsWith(kIconScheme); }
 
 	void save(obs_data_t *data) const;
 	void load(obs_data_t *data);
@@ -722,11 +906,29 @@ struct Entry {
 	 * indent means the same thing whatever the list is set to.
 	 */
 	int indent = 0;
+	/*
+	 * A Table's cells past the fourth. The first four columns are the four texts above, in order,
+	 * so a stacked list switched to a table keeps every line as a column and back again.
+	 */
+	QStringList extra;
+
+	/* The text in column `column` of a Table row. */
+	const QString &cell(int column) const;
+	void setCell(int column, const QString &value);
 
 	void save(obs_data_t *data) const;
 	void load(obs_data_t *data);
 
 	bool operator==(const Entry &other) const = default;
+};
+
+/* One column of a Table: its heading, how its cells are aligned, and its share of the width. */
+struct TableColumn {
+	QString header;
+	HAlign align = HAlign::Left;
+	double weight = 1.0;
+
+	bool operator==(const TableColumn &other) const = default;
 };
 
 /*
@@ -1018,8 +1220,41 @@ const QVector<QrLook> &qrLooks();
 const QrLook *matchingQrLook(const QrDesign &design);
 void applyQrLook(QrDesign &design, const QrLook &look);
 
+/*
+ * Where a list's rows come from and how they are read: a delimited file, an http(s) address (a
+ * Google Sheets link included), or -- as `feed:name` -- rows pushed to the roll over obs-websocket.
+ * A bound section's entries are the last rows its source gave, kept in the roll so that it draws
+ * the same with the source out of reach; reading the source again replaces them.
+ */
+struct ListBinding {
+	QString source;
+	/*
+	 * The field each column is read as, by number: 0 none, 1-4 the entry's four texts, 5 its
+	 * logo's path, 6 its logo's height, 7 and up a table's columns from its first. With no
+	 * mapping at all, the columns are the entry's cells in order.
+	 */
+	QStringList mapping;
+	bool header = false;
+	/* Read again each time the roll starts. A feed is live by nature and has no use for this. */
+	bool live = false;
+
+	bool isBound() const { return !source.trimmed().isEmpty(); }
+	/* The name rows are pushed under, or nothing for a source that is read. */
+	QString feed() const;
+
+	QVector<Entry> read(const CsvTable &table, bool skipEmpty = true) const;
+
+	void save(obs_data_t *data) const;
+	void load(obs_data_t *data);
+
+	bool operator==(const ListBinding &other) const = default;
+};
+
 struct Section {
-	SectionType type = SectionType::Title;
+	/* What it is made of; see SectionShape. `type()` is the name for it. */
+	SectionShape shape;
+	SectionType type() const { return typeOf(shape); }
+	void setType(SectionType to) { shape = shapeOf(to); }
 
 	/* Shown in the designer's section list only; never rendered. */
 	QString label;
@@ -1153,7 +1388,28 @@ struct Section {
 	/* Section Divider sections only: everything it draws. See Divider. */
 	Divider divider;
 
-	/* Multi-list sections only. */
+	/*
+	 * Table sections only. Cells are set in `style`, the header row in the secondary style, and the
+	 * columns are held `columnGap` apart. The header row takes the Title panel; rows take the entry
+	 * panels, so a table stripes the way a list does.
+	 */
+	QVector<TableColumn> tableColumns;
+	bool tableHeader = true;
+
+	/*
+	 * List options, all applied when the roll is laid out and none of them to the entries as typed:
+	 * the order, with duplicates (the same texts, whatever their case) dropped, and -- for a
+	 * multi-column list filled down -- columns evened out so the last is not left short.
+	 */
+	EntrySort entrySort = EntrySort::None;
+	EntrySortKey entrySortKey = EntrySortKey::Text;
+	bool dedupeEntries = false;
+	bool balanceColumns = false;
+
+	/* Where the entries come from, for a list that is kept in step with something outside the roll. */
+	ListBinding binding;
+
+	/* Multi-list sections only. A Row and a Table hold their cells `columnGap` apart too. */
 	int columns = 2;
 	int columnGap = 48;
 	/*
@@ -1348,16 +1604,24 @@ struct Section {
 	 * past behind it -- which is why the renderer leaves a hole where it would have been and
 	 * hands the block out as a picture of its own, the same bargain an animated logo strikes.
 	 *
-	 * `children` is what it holds. Any section type may go inside except another sticky block:
-	 * pinning something to something already pinned is a second kind of position with a second
-	 * set of rules, and one level is what the feature is for. The loader drops any that turn up,
-	 * so a hand-written document cannot smuggle one in either.
+	 * `children` is what it holds -- and what a Group and a Row hold. Any section type may go
+	 * inside, another block included: a block inside a block rides with it until its own slot
+	 * reaches its own pin, and pins with it when the outer block stops first (see RollTimeline).
+	 * The loader stops at kMaxSectionDepth levels.
 	 *
 	 * Held as std::vector rather than QVector because this is a member of the very type it holds:
 	 * the standard says a vector may be declared over an incomplete type, and Qt's containers
 	 * make no such promise.
 	 */
 	std::vector<Section> children;
+	/*
+	 * Row sections only: where a cell shorter than the row sits in it. A cell's share of the row's
+	 * width is its own `sectionWidth` against its neighbors', so equal by default.
+	 */
+	StickyAnchor cellAlign = StickyAnchor::Top;
+	/* When the section is in the roll; see SectionCondition. */
+	SectionCondition condition = SectionCondition::Always;
+	QString conditionVariable;
 
 	/*
 	 * When the block shows itself: on its way past with the roll, or only once the roll has gone.
@@ -1447,6 +1711,9 @@ struct Section {
 	 */
 	bool operator==(const Section &other) const = default;
 };
+
+/* Every plain setting a section has: what saving, loading and the editor's rows are driven by. */
+const QVector<Field<Section>> &sectionFields();
 
 struct Document {
 	QVector<Section> sections;
@@ -1543,6 +1810,58 @@ struct Document {
 	double startDelay = 0.0;
 
 	EndingActionConfig endingAction;
+	/* Further actions run when the roll ends, after `endingAction`, each after its own delay. */
+	QVector<EndingActionConfig> endingActions;
+	/*
+	 * A media source whose length the roll is fitted to, by name, when `fitDuration` is on: the
+	 * roll then runs exactly as long as the song. Empty fits to `fitSeconds`.
+	 */
+	QString fitMediaSource;
+
+	/*
+	 * Read `{variables}`, `**bold**`, `*italic*` and `{icon:name}` in text. Off for a roll written
+	 * before any of it existed, whose asterisks and braces mean themselves.
+	 */
+	bool markup = true;
+	/* The roll's own variables, by name. They win over the ones below. */
+	QVector<Variable> variables;
+	/*
+	 * Variables the host supplies -- the date, the scene, the profile -- kept current by whoever
+	 * plays the roll. Never saved: they are facts about the moment, not about the document.
+	 */
+	QVector<Variable> ambientVariables;
+
+	/*
+	 * How long the media source named by fitMediaSource runs, in seconds, or 0 when there is none or
+	 * it has not said. Never saved: whoever plays the roll asks the source and keeps this current.
+	 */
+	double fitMediaSeconds = 0.0;
+
+	/*
+	 * Brings ambientVariables up to now -- the date and the time, and OBS's current scene, profile
+	 * and scene collection, with `sourceName` as {source} -- and says whether any of them changed.
+	 */
+	bool refreshAmbientVariables(const QString &sourceName);
+
+	/* The value `{name}` stands for, or a null string when nothing carries that name. */
+	QString variableValue(const QString &name) const;
+	/*
+	 * Gives each bound list the rows `rows` has for it -- null for a list it has nothing for --
+	 * replacing its entries or, with `append`, adding to them. Returns true when any list changed.
+	 */
+	bool fillLists(const std::function<const CsvTable *(const ListBinding &)> &rows, bool append = false);
+	/* Takes the rows of `from`'s bound lists, wherever the two rolls have the same list in the same place. */
+	void takeBoundRows(const Document &from);
+	/* The sources that are read rather than pushed, each once; `liveOnly` for those read at every start. */
+	QStringList listSources(bool liveOnly) const;
+
+	/* Sets or adds one of the roll's own variables. Returns true when it changed anything. */
+	bool setVariable(const QString &name, const QString &value);
+	/*
+	 * This document as it is drawn: sections whose condition fails hidden, variables and markup
+	 * read into every text, lists sorted and deduplicated. Section indices are unchanged.
+	 */
+	Document resolved() const;
 
 	/* Null when no preset carries that name, including for an empty name. */
 	const TextStyle *findStylePreset(const QString &name) const;
@@ -1750,11 +2069,12 @@ struct Document {
 
 	/*
 	 * The version of the format `save` writes and `load` understands. 1 is everything written
-	 * before versions were recorded; 2 carries bundled fonts compressed and named by their hash.
+	 * before versions were recorded; 2 carries bundled fonts compressed and named by their hash; 3
+	 * reads markup in text unless told not to.
 	 * A document from a newer plugin still loads -- every reader here ignores what it does not
 	 * know -- and says so in the log.
 	 */
-	static constexpr int kSchemaVersion = 2;
+	static constexpr int kSchemaVersion = 3;
 
 	/*
 	 * This document with everything that only moves the finished roll taken out: scroll speed,

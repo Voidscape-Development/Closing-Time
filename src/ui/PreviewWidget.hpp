@@ -68,7 +68,7 @@ public:
 	 * The section drawn at full strength; every other one is dimmed. -1 highlights none. `label`
 	 * is the name tagged onto its outline, so the pane says which section is being edited.
 	 */
-	void setHighlightedSection(int index, const QString &label = QString());
+	void setHighlightedSection(const QVector<int> &path, const QString &label = QString());
 
 	/*
 	 * Runs the animated logos.
@@ -109,7 +109,7 @@ public:
 
 signals:
 	/* A click landed on a section: its index in the document's top-level list. */
-	void sectionClicked(int section);
+	void sectionClicked(const QVector<int> &path);
 
 protected:
 	void paintEvent(QPaintEvent *event) override;
@@ -135,9 +135,9 @@ private:
 	int maxPan() const;
 
 	/* The top-level section under a point in the pane, or -1. */
-	int sectionAt(const QPointF &position) const;
+	QVector<int> sectionAt(const QPointF &position) const;
 	/* Where a section's box is on screen, in widget pixels; empty when it has none. */
-	QRectF sectionScreenRect(int section) const;
+	QRectF sectionScreenRect(const QVector<int> &path) const;
 	/* The selection's outline, and a fainter one round the section under the pointer. */
 	void paintSelection(QPainter &painter) const;
 	/* The pane while the roll is playing: one canvas, at the moment being shown. */
@@ -167,9 +167,10 @@ private:
 	RollLayoutPtr layout;
 	QColor background = QColor(0, 0, 0, 0);
 	bool layoutBoxesVisible = false;
-	int highlightedSection = -1;
+	/* Sections are named the way the layout's boxes name them: an index at every level. */
+	QVector<int> highlightedSection;
 	QString highlightedLabel;
-	int hoveredSection = -1;
+	QVector<int> hoveredSection;
 	int scroll = 0;
 	Zoom zoom = Zoom::Fit;
 	int pan = 0;

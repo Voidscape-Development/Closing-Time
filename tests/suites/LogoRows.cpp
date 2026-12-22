@@ -299,7 +299,7 @@ CT_SUITE(logo_row_containment, "The whole logo-row configuration matrix staying 
 				  {{QStringLiteral("paired"), SectionType::HeaderWithSubtitleAndLogo},
 				   {QStringLiteral("single"), SectionType::HeaderWithLogo},
 				   {QStringLiteral("titled"), SectionType::TitleWithSubtitleAndLogo}},
-				  [](Section &s, SectionType v) { s.type = v; }),
+				  [](Section &s, SectionType v) { s.setType(v); }),
 		axis<LogoPlacement>(QStringLiteral("place"),
 				    {{QStringLiteral("edge"), LogoPlacement::Edge},
 				     {QStringLiteral("hug"), LogoPlacement::Hug},

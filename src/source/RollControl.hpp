@@ -20,6 +20,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <obs.h>
 
+#include <QStringList>
+
 namespace closingtime {
 
 /*
@@ -36,6 +38,12 @@ namespace closingtime {
  *       { "phase": "idle" | "delaying" | "running" | "finished", "time": seconds of roll time,
  *         "duration": seconds to the finish (-1 for a loop or a hold that never ends),
  *         "finished": bool, "paused": bool }
+ *   SetList                         { "sourceName": "...", "feed": "name", "rows": "delimited text",
+ *                                     "append": bool }
+ *       Gives every list bound to `feed:name` these rows, one per line with its cells delimited as
+ *       in a CSV file -- in place of the rows it has or, with append, after them. { "changed": bool }
+ *   RefreshLists                    { "sourceName": "..." }
+ *       Reads every list bound to a file or a link again, in the background. { "sources": count }
  *
  * and a vendor event, RollFinished { "sourceName": "..." }, beside the credits_finished signal.
  *
@@ -46,6 +54,15 @@ namespace closingtime {
 
 /* Registers the vendor. obs-websocket only accepts this from obs_module_post_load. */
 void registerRollControl();
+
+/*
+ * Reads `sources` -- files or links that lists of the roll are bound to -- on a worker thread and
+ * gives the roll their rows when they arrive. A source that cannot be read leaves its lists alone.
+ */
+void refreshLists(obs_source_t *source, const QStringList &sources);
+
+/* Waits out any read still running; for unload, before this module's code is unmapped. */
+void finishListReads();
 
 /* Tells anyone listening over obs-websocket that `source` has finished. */
 void notifyRollFinished(obs_source_t *source);

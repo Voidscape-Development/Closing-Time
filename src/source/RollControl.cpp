@@ -26,8 +26,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cmath>
 #include <cstring>
 
+#include "model/CreditsModel.hpp"
 #include "source/CreditsSource.hpp"
 #include "third-party/obs-websocket-api.h"
+#include "util/ListSource.hpp"
+
+#include <QHash>
+#include <QThreadPool>
 
 namespace closingtime {
 
@@ -101,7 +106,132 @@ void getState(obs_data_t *request, obs_data_t *response, void *)
 	calldata_free(&call);
 }
 
+/*
+ * The roll's own variables, read and written through its settings: that is where they are kept, and
+ * an update is the one way in that OBS makes safe from any thread.
+ */
+void getVariables(obs_data_t *request, obs_data_t *response, void *)
+{
+	OBSSourceAutoRelease source = rollFor(request, response);
+	if (!source)
+		return;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	OBSDataAutoRelease values = obs_data_create();
+	for (const Variable &variable : loadVariables(settings))
+		obs_data_set_string(values, variable.name.toUtf8().constData(), variable.value.toUtf8().constData());
+	obs_data_set_bool(response, "ok", true);
+	obs_data_set_obj(response, "variables", values);
+}
+
+void setVariable(obs_data_t *request, obs_data_t *response, void *)
+{
+	OBSSourceAutoRelease source = rollFor(request, response);
+	if (!source)
+		return;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	Document document;
+	document.variables = loadVariables(settings);
+	const bool named = !QString::fromUtf8(obs_data_get_string(request, "name")).trimmed().isEmpty();
+	if (named && document.setVariable(QString::fromUtf8(obs_data_get_string(request, "name")),
+					  QString::fromUtf8(obs_data_get_string(request, "value")))) {
+		saveVariables(settings, document.variables);
+		obs_source_update(source, settings);
+	}
+	obs_data_set_bool(response, "ok", named);
+	if (!named)
+		obs_data_set_string(response, "error", "name is required");
+}
+
+/* A list's rows, pushed: every list of the roll bound to `feed:<feed>` takes them through its own mapping. */
+void setList(obs_data_t *request, obs_data_t *response, void *)
+{
+	OBSSourceAutoRelease source = rollFor(request, response);
+	if (!source)
+		return;
+
+	const QString feed = QString::fromUtf8(obs_data_get_string(request, "feed")).trimmed();
+	const QString text = QString::fromUtf8(obs_data_get_string(request, "rows"));
+	const CsvTable table = parseCsv(text, guessDelimiter(text.left(64 * 1024)));
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	Document document;
+	document.load(settings);
+	const bool changed = !feed.isEmpty() &&
+			     document.fillLists(
+				     [&](const ListBinding &binding) {
+					     return binding.feed().compare(feed, Qt::CaseInsensitive) == 0 ? &table
+													   : nullptr;
+				     },
+				     obs_data_get_bool(request, "append"));
+	if (changed) {
+		document.save(settings);
+		obs_source_update(source, settings);
+	}
+	obs_data_set_bool(response, "ok", !feed.isEmpty());
+	obs_data_set_bool(response, "changed", changed);
+	if (feed.isEmpty())
+		obs_data_set_string(response, "error", "feed is required");
+}
+
+void refreshListsRequest(obs_data_t *request, obs_data_t *response, void *)
+{
+	OBSSourceAutoRelease source = rollFor(request, response);
+	if (!source)
+		return;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	Document document;
+	document.load(settings);
+	const QStringList sources = document.listSources(false);
+	refreshLists(source, sources);
+	obs_data_set_bool(response, "ok", true);
+	obs_data_set_int(response, "sources", sources.size());
+}
+
 } // namespace
+
+void refreshLists(obs_source_t *source, const QStringList &sources)
+{
+	if (sources.isEmpty())
+		return;
+
+	/*
+	 * Off this thread, which may be the one drawing frames: a source can take seconds to answer.
+	 * The roll is read again once the rows are in -- it may have been edited meanwhile -- and
+	 * changed through an update, which is the one way in that OBS makes safe from any thread.
+	 */
+	QThreadPool::globalInstance()->start([roll = OBSSource(source), sources] {
+		QHash<QString, CsvTable> tables;
+		for (const QString &from : sources) {
+			QString error;
+			if (!readListSource(from, QChar(), &tables[from], &error)) {
+				tables.remove(from);
+				obs_log(LOG_WARNING, "'%s': could not read the list at %s: %s; keeping the rows it has",
+					obs_source_get_name(roll), from.toUtf8().constData(),
+					error.toUtf8().constData());
+			}
+		}
+
+		OBSDataAutoRelease settings = obs_source_get_settings(roll);
+		Document document;
+		document.load(settings);
+		const bool changed = document.fillLists([&](const ListBinding &binding) {
+			const auto found = tables.constFind(binding.source);
+			return found != tables.constEnd() ? &*found : nullptr;
+		});
+		if (changed) {
+			document.save(settings);
+			obs_source_update(roll, settings);
+		}
+	});
+}
+
+void finishListReads()
+{
+	QThreadPool::globalInstance()->waitForDone();
+}
 
 void registerRollControl()
 {
@@ -128,6 +258,10 @@ void registerRollControl()
 		[](obs_data_t *request, obs_data_t *response, void *) { callProc(request, response, "restart"); },
 		nullptr);
 	obs_websocket_vendor_register_request(vendor, "GetState", getState, nullptr);
+	obs_websocket_vendor_register_request(vendor, "GetVariables", getVariables, nullptr);
+	obs_websocket_vendor_register_request(vendor, "SetVariable", setVariable, nullptr);
+	obs_websocket_vendor_register_request(vendor, "SetList", setList, nullptr);
+	obs_websocket_vendor_register_request(vendor, "RefreshLists", refreshListsRequest, nullptr);
 
 	obs_log(LOG_INFO, "credit rolls can be driven over obs-websocket as vendor 'closing-time'");
 }

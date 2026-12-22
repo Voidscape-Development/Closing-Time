@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "ui/CsvImportDialog.hpp"
 
+#include "util/ListSource.hpp"
+
 #include <obs-module.h>
 
 #include <QCheckBox>
@@ -32,8 +34,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QTableWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -64,10 +68,24 @@ const DelimiterOption kDelimiters[] = {
 
 } // namespace
 
-CsvImportDialog::CsvImportDialog(SectionType type, bool subtitles, QWidget *parent)
+ListBinding CsvImportDialog::binding() const
+{
+	return ListBinding{pathEdit->text().trimmed(), mappingIds(), headerBox->isChecked(), false};
+}
+
+QStringList CsvImportDialog::mappingIds() const
+{
+	QStringList ids;
+	for (const QComboBox *box : mapping)
+		ids.append(QString::number(box->currentData().toInt()));
+	return ids;
+}
+
+CsvImportDialog::CsvImportDialog(SectionType type, bool subtitles, QWidget *parent, const QStringList &headers)
 	: QDialog(parent),
 	  targetType(type),
-	  rowSubtitles(subtitles)
+	  rowSubtitles(subtitles),
+	  tableHeaders(headers)
 {
 	setWindowTitle(moduleText("Import.Title"));
 	setModal(true);
@@ -81,6 +99,7 @@ CsvImportDialog::CsvImportDialog(SectionType type, bool subtitles, QWidget *pare
 	auto *fileLayout = new QHBoxLayout(fileRow);
 	fileLayout->setContentsMargins(0, 0, 0, 0);
 	pathEdit = new QLineEdit(fileRow);
+	pathEdit->setPlaceholderText(moduleText("Import.File.Placeholder"));
 	browseButton = new QPushButton(moduleText("Import.Browse"), fileRow);
 	fileLayout->addWidget(pathEdit);
 	fileLayout->addWidget(browseButton);
@@ -176,6 +195,13 @@ bool CsvImportDialog::replaceExisting() const
 
 QVector<CsvImportDialog::Field> CsvImportDialog::availableFields() const
 {
+	if (targetType == SectionType::Table) {
+		QVector<Field> fields{Field::Ignore};
+		for (int column = 0; column < std::max<qsizetype>(1, tableHeaders.size()); ++column)
+			fields.append(static_cast<Field>(static_cast<int>(Field::Cell) + column));
+		return fields;
+	}
+
 	switch (targetType) {
 	case SectionType::LogoList:
 	case SectionType::MultiLogoList:
@@ -210,6 +236,11 @@ QVector<CsvImportDialog::Field> CsvImportDialog::availableFields() const
 
 QString CsvImportDialog::fieldLabel(Field field) const
 {
+	if (const int cell = static_cast<int>(field) - static_cast<int>(Field::Cell); cell >= 0) {
+		const QString header = tableHeaders.value(cell).trimmed();
+		return header.isEmpty() ? moduleText("Designer.Column.Number").arg(cell + 1) : header;
+	}
+
 	const bool subtitles = sectionUsesSubtitles(targetType);
 
 	/* A stack's columns are its lines, numbered top to bottom. */
@@ -292,10 +323,10 @@ void CsvImportDialog::reloadFile()
 		return;
 	}
 
-	const QChar delimiter = delimiterBox->currentData().toChar();
-
+	/* A file is read with the delimiter chosen here; an address has no Browse to have guessed it. */
+	const bool remote = path.startsWith(QLatin1String("http"), Qt::CaseInsensitive);
 	QString error;
-	if (!parseCsvFile(path, delimiter, &table, &error)) {
+	if (!readListSource(path, remote ? QChar() : delimiterBox->currentData().toChar(), &table, &error)) {
 		table.clear();
 		statusLabel->setText(moduleText("Import.ReadFailed") + QStringLiteral(": ") + error);
 	}
@@ -410,57 +441,7 @@ void CsvImportDialog::refreshPreview()
 
 void CsvImportDialog::accept()
 {
-	imported.clear();
-
-	const bool hasHeader = headerBox->isChecked();
-	const bool skipEmpty = skipEmptyBox->isChecked();
-	const int firstRow = hasHeader && !table.isEmpty() ? 1 : 0;
-
-	for (int row = firstRow; row < table.size(); ++row) {
-		const QStringList &source = table.at(row);
-
-		Entry entry;
-		bool hasContent = false;
-
-		for (int column = 0; column < mapping.size() && column < source.size(); ++column) {
-			const auto field = static_cast<Field>(mapping.at(column)->currentData().toInt());
-			const QString value = source.at(column).trimmed();
-			if (field == Field::Ignore)
-				continue;
-
-			switch (field) {
-			case Field::Text:
-				entry.text = value;
-				break;
-			case Field::SecondaryText:
-				entry.secondaryText = value;
-				break;
-			case Field::Subtitle:
-				entry.subtitle = value;
-				break;
-			case Field::SecondarySubtitle:
-				entry.secondarySubtitle = value;
-				break;
-			case Field::LogoPath:
-				entry.logo.path = value;
-				break;
-			case Field::LogoHeight:
-				if (const int height = value.toInt(); height > 0)
-					entry.logo.maxHeight = height;
-				break;
-			case Field::Ignore:
-				break;
-			}
-
-			hasContent = hasContent || !value.isEmpty();
-		}
-
-		if (skipEmpty && !hasContent)
-			continue;
-
-		imported.append(entry);
-	}
-
+	imported = binding().read(table, skipEmptyBox->isChecked());
 	QDialog::accept();
 }
 

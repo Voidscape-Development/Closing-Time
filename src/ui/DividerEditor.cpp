@@ -1963,7 +1963,7 @@ void DividerEditor::renderPreview()
 	}
 
 	Section section = previewSource();
-	section.type = SectionType::SectionDivider;
+	section.setType(SectionType::SectionDivider);
 	section.divider = model;
 	section.visible = true;
 	section.paddingTop = 6;

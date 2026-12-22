@@ -191,7 +191,7 @@ void PreviewWidget::setLayoutBoxesVisible(bool visible)
 	update();
 }
 
-void PreviewWidget::setHighlightedSection(int index, const QString &label)
+void PreviewWidget::setHighlightedSection(const QVector<int> &index, const QString &label)
 {
 	if (index == highlightedSection && label == highlightedLabel)
 		return;
@@ -331,10 +331,10 @@ void PreviewWidget::wheelEvent(QWheelEvent *event)
 	event->accept();
 }
 
-int PreviewWidget::sectionAt(const QPointF &position) const
+QVector<int> PreviewWidget::sectionAt(const QPointF &position) const
 {
 	if (!layout || playbackActive)
-		return -1;
+		return {};
 
 	const qreal scale = scaleFactor();
 	const QPointF at((position.x() - canvasLeft()) / scale, (position.y() + scroll) / scale);
@@ -346,26 +346,26 @@ int PreviewWidget::sectionAt(const QPointF &position) const
 	constexpr qreal kMarkerReach = 5.0;
 	for (const ActionCuePlacement &cue : layout->cues) {
 		if (std::abs((markerTop(cue) - at.y()) * scale) <= kMarkerReach)
-			return cue.section;
+			return {cue.section};
 	}
 
+	/* The deepest section under the point: a child of a group or a row is picked rather than what holds it. */
+	QVector<int> found;
 	for (const LayoutBox &box : layout->boxes) {
-		if ((box.kind == LayoutBox::Kind::Section || box.kind == LayoutBox::Kind::Sticky) &&
-		    box.rect.contains(at))
-			return box.section;
+		if (box.kind == LayoutBox::Kind::Section && box.path.size() > found.size() && box.rect.contains(at))
+			found = box.path;
 	}
-
-	return -1;
+	return found;
 }
 
-QRectF PreviewWidget::sectionScreenRect(int section) const
+QRectF PreviewWidget::sectionScreenRect(const QVector<int> &section) const
 {
-	if (!layout || section < 0)
+	if (!layout || section.isEmpty())
 		return QRectF();
 
 	QRectF united;
 	for (const LayoutBox &box : layout->boxes) {
-		if (box.section == section &&
+		if (box.path == section &&
 		    (box.kind == LayoutBox::Kind::Section || box.kind == LayoutBox::Kind::Sticky))
 			united = united.isNull() ? box.rect : united.united(box.rect);
 	}
@@ -379,10 +379,10 @@ QRectF PreviewWidget::sectionScreenRect(int section) const
 
 void PreviewWidget::mouseMoveEvent(QMouseEvent *event)
 {
-	const int under = sectionAt(event->position());
+	const QVector<int> under = sectionAt(event->position());
 	if (under != hoveredSection) {
 		hoveredSection = under;
-		setCursor(under >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
+		setCursor(!under.isEmpty() ? Qt::PointingHandCursor : Qt::ArrowCursor);
 		update();
 	}
 	QWidget::mouseMoveEvent(event);
@@ -390,8 +390,8 @@ void PreviewWidget::mouseMoveEvent(QMouseEvent *event)
 
 void PreviewWidget::leaveEvent(QEvent *event)
 {
-	if (hoveredSection >= 0) {
-		hoveredSection = -1;
+	if (!hoveredSection.isEmpty()) {
+		hoveredSection.clear();
 		update();
 	}
 	QWidget::leaveEvent(event);
@@ -409,8 +409,8 @@ void PreviewWidget::mousePressEvent(QMouseEvent *event)
 		return;
 	}
 
-	const int section = sectionAt(event->position());
-	if (section >= 0) {
+	const QVector<int> section = sectionAt(event->position());
+	if (!section.isEmpty()) {
 		emit sectionClicked(section);
 		event->accept();
 		return;
@@ -597,7 +597,7 @@ void PreviewWidget::paintSelection(QPainter &painter) const
 	painter.setRenderHint(QPainter::Antialiasing);
 	painter.setBrush(Qt::NoBrush);
 
-	if (hoveredSection >= 0 && hoveredSection != highlightedSection) {
+	if (!hoveredSection.isEmpty() && hoveredSection != highlightedSection) {
 		const QRectF hovered = sectionScreenRect(hoveredSection);
 		if (!hovered.isEmpty()) {
 			QPen pen(QColor(255, 255, 255, 110), 1);
@@ -608,7 +608,7 @@ void PreviewWidget::paintSelection(QPainter &painter) const
 	}
 
 	/* The overlay already draws the selected section at full strength, so this is for the plain view. */
-	if (!layoutBoxesVisible && highlightedSection >= 0) {
+	if (!layoutBoxesVisible && !highlightedSection.isEmpty()) {
 		const QRectF selected = sectionScreenRect(highlightedSection);
 		if (!selected.isEmpty()) {
 			QColor accent = palette().color(QPalette::Highlight).lighter(130);
@@ -750,7 +750,8 @@ void PreviewWidget::paintLayoutBoxes(QPainter &painter, const QRect &canvasColum
 			if (mapped.bottom() < 0 || mapped.top() > height())
 				continue;
 
-			const bool dim = highlightedSection >= 0 && box.section != highlightedSection;
+			const bool dim = !highlightedSection.isEmpty() &&
+					 box.path.mid(0, highlightedSection.size()) != highlightedSection;
 
 			QColor color = layoutBoxColor(kind);
 			color.setAlpha(dim ? 60 : 230);
@@ -885,7 +886,7 @@ void PreviewWidget::paintActionMarkers(QPainter &painter, const QRect &canvasCol
 		if (y < -metrics.height() || y > height() + metrics.height())
 			continue;
 
-		const bool dim = highlightedSection >= 0 && cue.section != highlightedSection;
+		const bool dim = !highlightedSection.isEmpty() && cue.section != highlightedSection.first();
 		QColor color = layoutBoxColor(LayoutBox::Kind::Action);
 		color.setAlpha(dim ? 110 : 255);
 

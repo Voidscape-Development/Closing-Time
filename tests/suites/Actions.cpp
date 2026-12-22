@@ -76,7 +76,7 @@ CT_SUITE(action_defaults, "A new Action section")
 	check(section.actions.front().type == EndingActionType::SetSourceVisible, "which shows a source");
 	checkNear(section.actionLine, 1.0, 1e-9, "and fires as it comes into frame");
 	checkEq(section.paddingTop + section.paddingBottom, 0, "and carries no padding");
-	check(!sectionUsesText(section.type) && !sectionUsesLogos(section.type) && !sectionUsesEntries(section.type),
+	check(!section.shape.usesText() && !section.shape.usesLogos() && !section.shape.usesEntries(),
 	      "it has no content of its own");
 	check(section.displayLabel().contains(QStringLiteral("Action")), "the list names it as an action");
 }

@@ -50,7 +50,8 @@ CT_SUITE(layout_every_type, "Measure/render agreement and containment, over ever
 	int markerCount = 0;
 	visitSections(document.sections, [&sectionCount, &markerCount](const Section &section) {
 		/* An Action section or a Page Break is a marker rather than a box, and reports itself as one. */
-		if (section.visible && (section.type == SectionType::Action || section.type == SectionType::PageBreak))
+		if (section.visible &&
+		    (section.type() == SectionType::Action || section.type() == SectionType::PageBreak))
 			++markerCount;
 		else if (section.visible)
 			++sectionCount;
@@ -120,7 +121,9 @@ CT_SUITE(layout_padding, "Padding and the section box, over every section type")
 		 * rather than skipped, because "this type ignores the setting" is exactly the kind of
 		 * thing that should fail here if it ever stops being true quietly.
 		 */
-		const QRectF box = boxOf(narrowDocument, LayoutBox::Kind::Section);
+		/* A container reports its children's boxes ahead of its own, which is the last. */
+		const QVector<QRectF> sectionBoxes = boxesOf(narrowDocument, LayoutBox::Kind::Section);
+		const QRectF box = sectionBoxes.isEmpty() ? QRectF() : sectionBoxes.last();
 		if (type == SectionType::StickyBlock) {
 			checkNear(box.width(), document.width, 1.0, "a sticky block spans the canvas");
 			continue;

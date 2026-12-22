@@ -50,7 +50,9 @@ void applyPlayback(TimelineInputs *inputs, const Document &document)
 	inputs->scrollSpeed = document.scrollSpeed;
 	inputs->loop = document.loop;
 	inputs->mode = document.playbackMode;
-	inputs->fitSeconds = document.fitDuration ? document.fitSeconds : 0.0;
+	inputs->fitSeconds = !document.fitDuration            ? 0.0
+			     : document.fitMediaSeconds > 0.0 ? document.fitMediaSeconds
+							      : document.fitSeconds;
 	inputs->pageHold = document.pageHold;
 	inputs->pageTransition = document.pageTransition;
 	inputs->pageTransitionTime = document.pageTransitionTime;
@@ -93,6 +95,10 @@ RollTimeline::RollTimeline(const TimelineInputs &inputs) : in(inputs)
 	hold = in.pageHold;
 
 	schedule.resize(in.blocks.size());
+	for (int i = 0; i < in.blocks.size(); ++i) {
+		if (in.blocks.at(i).parent >= i)
+			in.blocks[i].parent = -1;
+	}
 
 	if (paged()) {
 		buildPages();
@@ -310,6 +316,20 @@ double RollTimeline::stripOffsetAt(double t) const
 	return speed * std::clamp(t, 0.0, std::min(travel, finish));
 }
 
+/*
+ * Where a block's slot is carried to at `t` by what it sits in: the roll, or -- for a block inside
+ * another -- that block, wherever it has got to. A nested block rides in its parent until it
+ * reaches a pin of its own, so a parent that pins short of that carries it no further until the
+ * parent is let go.
+ */
+double RollTimeline::carrierTopAt(int index, double t) const
+{
+	const TimelineBlock &block = in.blocks.at(index);
+	if (block.parent < 0)
+		return in.canvasHeight + block.slotTop - stripOffsetAt(t);
+	return blockTopAt(block.parent, t) + block.slotTop - in.blocks.at(block.parent).slotTop;
+}
+
 double RollTimeline::blockTopAt(int index, double t) const
 {
 	const TimelineBlock &block = in.blocks.at(index);
@@ -327,7 +347,7 @@ double RollTimeline::blockTopAt(int index, double t) const
 	 * exactly the lower of the two positions, which is what lets one expression serve a block on its
 	 * way up, one holding, and a roll parked anywhere under manual scroll.
 	 */
-	return std::max(block.pinnedTop, in.canvasHeight + block.slotTop - stripOffsetAt(t));
+	return std::max(block.pinnedTop, carrierTopAt(index, t));
 }
 
 /*
@@ -380,8 +400,13 @@ void RollTimeline::simulate()
 	const double rollCleared = speed > 0.0 ? (canvasHeight + std::max(0, in.stripHeight - in.leadOut)) / speed
 					       : kNever;
 
+	/* A block inside one that is not up yet is not up either. */
 	const auto showing = [&](int i) {
-		return state.at(i) != BlockState::Hidden;
+		for (; i >= 0; i = in.blocks.at(i).parent) {
+			if (state.at(i) == BlockState::Hidden)
+				return false;
+		}
+		return true;
 	};
 
 	/* Whether anything a viewer could see of another block is on the frame at `t`. */
@@ -445,13 +470,29 @@ void RollTimeline::simulate()
 				/* Considered below, once everything that could happen before it is known. */
 				break;
 
-			case BlockState::Waiting:
-				if (!finished && speed > 0.0) {
+			case BlockState::Waiting: {
+				const int parent = block.parent;
+				const bool riding = parent < 0 || state.at(parent) == BlockState::Waiting;
+				if (speed <= 0.0) {
+					break;
+				} else if (riding && !finished) {
 					const double reaches =
 						std::max(0.0, (canvasHeight + block.slotTop - block.pinnedTop) / speed);
 					consider(std::max(now, std::min(reaches, travel)), Event::Pin, i);
+				} else if (!riding) {
+					/* Where it rests in its parent; a parent let go carries it up from there. */
+					const double rest = in.blocks.at(parent).pinnedTop + block.slotTop -
+							    in.blocks.at(parent).slotTop;
+					if (state.at(parent) == BlockState::Released)
+						consider(std::max(now, schedule.at(parent).release +
+									       std::max(0.0, rest - block.pinnedTop) /
+										       speed),
+							 Event::Pin, i);
+					else if (!finished && rest <= block.pinnedTop)
+						consider(now, Event::Pin, i);
 				}
 				break;
+			}
 
 			case BlockState::Entering:
 				consider(std::max(now, times.enter + std::max(0.0, block.fadeIn)), Event::FadeEnd, i);
@@ -652,6 +693,36 @@ double RollTimeline::cueCrossing(int index) const
 	const BlockSchedule &times = schedule.at(cue.block);
 	const double pinned = block.pinnedTop + cue.top;
 
+	/*
+	 * In a block inside a block the marker's climb has a corner wherever the block or anything it
+	 * sits in comes up, pins or is let go, and is a straight line between them: the first stretch
+	 * that ends at or past the line is the one it is crossed in.
+	 */
+	if (block.parent >= 0) {
+		if (times.enter == kNever)
+			return kNever;
+		QVector<double> corners{stops};
+		for (int at = cue.block; at >= 0; at = in.blocks.at(at).parent)
+			corners << schedule.at(at).enter << schedule.at(at).pin << schedule.at(at).release;
+		std::sort(corners.begin(), corners.end());
+
+		const auto height = [&](double t) {
+			return blockTopAt(cue.block, t) + cue.top - cue.line;
+		};
+		double from = times.enter;
+		if (height(from) <= 0.0)
+			return from;
+		for (double corner : corners) {
+			if (corner <= from || corner == kNever || !std::isfinite(corner))
+				continue;
+			if (height(corner) <= 0.0)
+				return from + (corner - from) * height(from) / (height(from) - height(corner));
+			from = corner;
+		}
+		const double fall = height(from) - height(from + 1.0);
+		return fall > 0.0 ? from + height(from) / fall : kNever;
+	}
+
 	if (!stickyEntranceWaitsForRoll(block.entrance)) {
 		/* Traveling with the roll, it crosses on the way up if the pin is past the line. */
 		const double rising = std::max(0.0, (in.canvasHeight + block.slotTop + cue.top - cue.line) / speed);
@@ -679,13 +750,21 @@ BlockFrame RollTimeline::blockAt(int index, double t) const
 	if (t < times.enter)
 		return frame;
 
+	/* A block inside another is up only while that one is, and no more solid than it. */
+	if (block.parent >= 0) {
+		const BlockFrame parent = blockAt(block.parent, t);
+		if (!parent.showing)
+			return frame;
+		frame.alpha = parent.alpha;
+	}
+
 	frame.showing = true;
 	frame.top = blockTopAt(index, t);
 	frame.released = t >= times.release;
 	frame.held = !frame.released && (stickyEntranceWaitsForRoll(block.entrance) || t >= times.pin);
 
 	if (stickyEntranceWaitsForRoll(block.entrance) && t < times.pin && block.fadeIn > 0.0)
-		frame.alpha = std::clamp((t - times.enter) / block.fadeIn, 0.0, 1.0);
+		frame.alpha *= std::clamp((t - times.enter) / block.fadeIn, 0.0, 1.0);
 
 	return frame;
 }
@@ -774,17 +853,28 @@ RollFrame RollTimeline::evaluateScrubbed(double offset) const
 
 	frame.blocks.resize(in.blocks.size());
 
-	/* Blocks that travel with the roll first: they are where the position puts them, pinned or not. */
-	for (int i = 0; i < in.blocks.size(); ++i) {
+	/*
+	 * Blocks that travel with the roll first: they are where the position puts them, pinned or not.
+	 * One inside another is where that one puts it, so it is placed once that one has been -- on
+	 * this pass or, inside a card that waits for the roll, on the one after those are up.
+	 */
+	const auto ride = [&](int i) {
 		const TimelineBlock &block = in.blocks.at(i);
-		if (stickyEntranceWaitsForRoll(block.entrance))
-			continue;
-
 		BlockFrame &out = frame.blocks[i];
+		if (stickyEntranceWaitsForRoll(block.entrance) || out.showing)
+			return;
+		if (block.parent >= 0 && !frame.blocks.at(block.parent).showing)
+			return;
+
+		const double carried = block.parent < 0 ? stripTop + block.slotTop
+							: frame.blocks.at(block.parent).top + block.slotTop -
+								  in.blocks.at(block.parent).slotTop;
 		out.showing = true;
-		out.top = std::max(block.pinnedTop, stripTop + block.slotTop);
-		out.held = stripTop + block.slotTop <= block.pinnedTop;
-	}
+		out.top = std::max(block.pinnedTop, carried);
+		out.held = carried <= block.pinnedTop;
+	};
+	for (int i = 0; i < in.blocks.size(); ++i)
+		ride(i);
 
 	/*
 	 * Then the ones that wait, in order: up once the roll has gone by, if nothing already on the frame
@@ -793,6 +883,8 @@ RollFrame RollTimeline::evaluateScrubbed(double offset) const
 	for (int i = 0; i < in.blocks.size(); ++i) {
 		const TimelineBlock &block = in.blocks.at(i);
 		if (!stickyEntranceWaitsForRoll(block.entrance) || !rollCleared)
+			continue;
+		if (block.parent >= 0 && !frame.blocks.at(block.parent).showing)
 			continue;
 
 		bool blocked = false;
@@ -809,6 +901,8 @@ RollFrame RollTimeline::evaluateScrubbed(double offset) const
 		out.top = block.pinnedTop;
 		out.held = true;
 	}
+	for (int i = 0; i < in.blocks.size(); ++i)
+		ride(i);
 
 	const double t = speed > 0.0 ? frame.offset / speed : 0.0;
 	frame.logoElapsedMs.reserve(in.logos.size());

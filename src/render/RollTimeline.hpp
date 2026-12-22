@@ -57,6 +57,8 @@ struct TimelineBlock {
 	double margin = 0.0;
 	/* Where the slot's top edge sits in canvas space once pinned. */
 	double pinnedTop = 0.0;
+	/* The block this one sits inside, which always comes before it, or -1 for a block in the roll. */
+	int parent = -1;
 
 	StickyEntrance entrance = StickyEntrance::WithRoll;
 	double fadeIn = 0.0;
@@ -295,6 +297,7 @@ private:
 	int pageHolding(double stripY) const;
 	double stripOffsetAt(double t) const;
 	double blockTopAt(int index, double t) const;
+	double carrierTopAt(int index, double t) const;
 	BlockFrame blockAt(int index, double t) const;
 	double logoStart(int index) const;
 	double cueCrossing(int index) const;
