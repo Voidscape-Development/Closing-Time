@@ -880,118 +880,6 @@ void paintLogo(QPainter *painter, const LogoArt &art, const QRect &rect, const T
 }
 
 /*
- * Gathers the boxes the layout puts things in, for the designer's overlay.
- *
- * Null everywhere except the one measure pass that is asked for them, so the layout code can
- * report a rectangle without checking first whether anyone is listening, and the source's own
- * renders carry no cost for a feature only the designer uses.
- */
-struct BoxCollector {
-	LayoutBoxes *boxes = nullptr;
-	int section = -1;
-
-	void add(LayoutBox::Kind kind, const QRectF &rect)
-	{
-		/* Nothing was placed, so there is nothing to outline: an empty entry, a missing logo. */
-		if (rect.width() <= 0.0 || rect.height() <= 0.0)
-			return;
-
-		boxes->append(LayoutBox{kind, section, rect});
-	}
-};
-
-/*
- * Gathers the animated logos the layout placed, for whoever draws over the strip.
- *
- * Unlike the box collector this is not an optional extra the designer alone pays for: an animated
- * logo that is not reported is a hole in the roll with nothing drawn into it. It is filled during
- * the measure pass for the same reason the boxes are -- that pass visits each section once,
- * whatever tiles the section straddles.
- */
-/*
- * Collects the sticky blocks the layout placed, the way AnimatedCollector collects animated logos.
- *
- * Only a caller that can actually draw a block over the strip asks for these -- the source and the
- * designer's preview. `measure()` passes nothing and rasterizes nothing, so asking a roll how tall
- * it is stays as cheap as it was.
- */
-struct StickyCollector {
-	QVector<StickyBlockPlacement> *placements = nullptr;
-	int section = -1;
-	/* The block the blocks being collected sit inside, or -1 for the roll. */
-	int parent = -1;
-};
-
-/*
- * Collects the Action sections' markers, the way StickyCollector collects blocks. `block` is the
- * block the markers being collected travel with, or -1 for the roll.
- */
-struct CueCollector {
-	QVector<ActionCuePlacement> *placements = nullptr;
-	int section = -1;
-	int block = -1;
-	/* The slot's top edge, for markers in a block, which are placed relative to it. */
-	int origin = 0;
-
-	void add(const Section &marker, int top)
-	{
-		if (!placements)
-			return;
-
-		ActionCuePlacement placement;
-		placement.top = top - origin;
-		placement.block = block;
-		placement.line = std::clamp(marker.actionLine, 0.0, 1.0);
-		placement.actions = marker.actions;
-		placement.section = section;
-		placements->append(std::move(placement));
-	}
-};
-
-struct AnimatedCollector {
-	QVector<AnimatedLogoPlacement> *placements = nullptr;
-	int section = -1;
-	/* The block the logos being collected are drawn inside, or -1 for the roll. */
-	int block = -1;
-
-	void add(const LogoArt &art, const LogoRef &ref, const QRect &rect, const TextStyle &style)
-	{
-		if (!placements || !art.isAnimated() || rect.isEmpty())
-			return;
-
-		AnimatedLogoPlacement placement;
-		placement.rect = QRectF(rect);
-		placement.animation = art.animation;
-		placement.playback = ref.playback;
-		placement.section = section;
-		placement.block = block;
-
-		if (style.shadow.enabled && ref.playback.animatedShadow) {
-			/*
-			 * One blur per frame, taken here so the compositor never has to. The frames
-			 * are all the same size, so the offset the first one comes back with is the
-			 * offset for all of them.
-			 */
-			placement.shadowFrames.reserve(art.animation->frames.size());
-			for (const LogoFrame &frame : art.animation->frames) {
-				QPointF offset;
-				QImage shadow = logoShadowImage(frame.image, rect.size(), style.shadow, &offset);
-				if (shadow.isNull()) {
-					placement.shadowFrames.clear();
-					break;
-				}
-
-				placement.shadowOffset = offset;
-				placement.shadowFrames.append(
-					shadow.convertToFormat(QImage::Format_ARGB32_Premultiplied));
-			}
-		}
-
-		placements->append(placement);
-	}
-};
-
-/*
  * Where a logo's artwork comes from: stills, animations, or neither.
  *
  * Carried as one thing rather than as two more parameters through a layout that already threads
@@ -1004,6 +892,85 @@ struct LogoSource {
 
 	LogoArt resolve(const LogoRef &ref) const { return resolveLogoArt(stills, animations, ref); }
 };
+
+/* What a roll is laid out with, and what its pictures are painted with afterwards. */
+struct Tools {
+	LogoSource logos;
+	BridgeArtCache *bridges = nullptr;
+	DividerArtCache *dividers = nullptr;
+};
+
+/* An animated logo the layout placed, kept until somebody asks where they all are. */
+struct LogoUse {
+	LogoArt art;
+	LogoRef ref;
+	TextStyle style;
+};
+
+/* Stands where a painter would, for a call that only wants to know how tall something is. */
+QPainter *const kMeasure = nullptr;
+
+} // namespace
+
+/*
+ * One thing the layout placed.
+ *
+ * The roll is laid out once, into a tree of these, and everything afterwards reads the tree: a chunk
+ * is painted by walking it and skipping what the chunk cannot see, the designer's overlay is its
+ * boxes, a click is answered by the deepest section under it, and a sticky block's picture is the
+ * part of the tree under the block. Nothing is laid out a second time to find out where it went.
+ *
+ * A node is in strip space as it was laid out. `shift` moves it and everything under it, which is
+ * how a cell of a row is lined up against its neighbors after the tallest of them is known.
+ */
+struct LayoutNode {
+	using Paint = std::function<void(QPainter *, const Tools &)>;
+
+	QRectF rect;
+	QPointF shift;
+	/* A LayoutBox::Kind the overlay shows this as, or -1. */
+	int box = -1;
+	/* What it draws, before anything under it. Reads its files through the tools it is handed. */
+	Paint paint;
+	/* The section this is the whole of; null for the pieces inside one. */
+	const Section *section = nullptr;
+	/* A sticky block's slot: a picture of its own, and never part of the picture around it. */
+	bool block = false;
+	std::shared_ptr<const LogoUse> logo;
+	std::vector<LayoutNode> children;
+
+	void draw(const QRectF &where, Paint with)
+	{
+		LayoutNode leaf;
+		leaf.rect = where;
+		leaf.paint = std::move(with);
+		children.push_back(std::move(leaf));
+	}
+};
+
+namespace {
+
+int layoutText(LayoutNode *out, const QString &text, const TextStyle &style, qreal x, qreal y, qreal width)
+{
+	const int height = layoutText(kMeasure, text, style, x, y, width);
+	if (out && height > 0) {
+		out->draw(QRectF(x, y, width, height),
+			  [=](QPainter *painter, const Tools &) { layoutText(painter, text, style, x, y, width); });
+	}
+	return height;
+}
+
+int layoutParagraph(LayoutNode *out, const QString &text, const TextStyle &style, bool justify, qreal x, qreal y,
+		    qreal width)
+{
+	const int height = layoutParagraph(kMeasure, text, style, justify, x, y, width);
+	if (out && height > 0) {
+		out->draw(QRectF(x, y, width, height), [=](QPainter *painter, const Tools &) {
+			layoutParagraph(painter, text, style, justify, x, y, width);
+		});
+	}
+	return height;
+}
 
 /*
  * The panels one section draws, resolved once and carried to every place that puts content down.
@@ -1022,11 +989,10 @@ struct LogoSource {
  */
 class SectionPanels {
 public:
-	SectionPanels(QPainter *painter, const Document &document, const Section &section, LogoCache *images)
-		: painter(painter),
+	SectionPanels(LayoutNode *out, const Document &document, const Section &section)
+		: out(out),
 		  document(&document),
 		  section(&section),
-		  images(images),
 		  alternating(section.hasBackground(BackgroundSlot::EntryAlt))
 	{
 	}
@@ -1034,12 +1000,18 @@ public:
 	/* True when this slot would paint, and therefore worth measuring a box for. */
 	bool wants(BackgroundSlot slot) const
 	{
-		return painter && document->effectiveBackground(*section, slot).isVisible();
+		return out && document->effectiveBackground(*section, slot).isVisible();
 	}
 
 	void paint(BackgroundSlot slot, const QRectF &box) const
 	{
-		paintBackgroundPanel(painter, document->effectiveBackground(*section, slot), box, images);
+		if (!wants(slot))
+			return;
+		out->draw(box,
+			  [document = document, section = section, slot, box](QPainter *painter, const Tools &with) {
+				  paintBackgroundPanel(painter, document->effectiveBackground(*section, slot), box,
+						       with.logos.stills);
+			  });
 	}
 
 	/* Which slot the entry at `index` in this section's list is paneled from. */
@@ -1049,10 +1021,9 @@ public:
 	}
 
 private:
-	QPainter *painter;
+	LayoutNode *out;
 	const Document *document;
 	const Section *section;
-	LogoCache *images;
 	bool alternating;
 };
 
@@ -1404,6 +1375,22 @@ int paintBridge(QPainter *painter, const PreparedBridge &bridge, const Section &
 	return qCeil(bridge.art.height);
 }
 
+int paintBridge(LayoutNode *out, const PreparedBridge &bridge, const Section &section, const TextStyle &style,
+		BridgeArtCache *bridges, qreal x, qreal top, qreal width)
+{
+	const int height = paintBridge(kMeasure, bridge, section, style, bridges, x, top, width);
+	if (out && height > 0) {
+		/* Prepared again from the painter's own cache, which is what notes the file it was read from. */
+		const qreal reach = std::abs(section.bridgeOffset);
+		out->draw(QRectF(x, top - reach, width, height + reach * 2),
+			  [=, &section](QPainter *painter, const Tools &with) {
+				  paintBridge(painter, prepareBridge(section, style, with.bridges, width), section,
+					      style, with.bridges, x, top, width);
+			  });
+	}
+	return height;
+}
+
 /*
  * One line of a stacked pair, as the pair's own drawing order leaves it.
  *
@@ -1456,8 +1443,8 @@ StackedLine topStackedLine(const Section &section, const QString &title, const Q
  * and the subtitle still `subtitle` drawn in `subtitleStyle`, so flipping the order never
  * moves content between the two fields.
  */
-template<typename Record>
-int layoutTitleSubtitle(QPainter *painter, const Section &section, const TextStyle &titleStyle,
+template<typename Target, typename Record>
+int layoutTitleSubtitle(Target *painter, const Section &section, const TextStyle &titleStyle,
 			const TextStyle &subtitleStyle, const QString &title, const QString &subtitle, qreal x, qreal y,
 			qreal width, const Record &record, const SectionPanels *panels = nullptr)
 {
@@ -1483,7 +1470,7 @@ int layoutTitleSubtitle(QPainter *painter, const Section &section, const TextSty
 		if (!panels || !panels->wants(slot))
 			return;
 
-		const int height = layoutText(nullptr, text, style, x, top, width);
+		const int height = layoutText(kMeasure, text, style, x, top, width);
 		if (height > 0)
 			panels->paint(slot, QRectF(x, top, width, height));
 	};
@@ -1643,7 +1630,7 @@ QSizeF measureDividerPiece(const DividerElement &element, const TextStyle &style
 		 * it is for.
 		 */
 		const qreal width = naturalTextWidth(element.text, style);
-		return QSizeF(width, layoutText(nullptr, element.text, style, 0, 0, width));
+		return QSizeF(width, layoutText(kMeasure, element.text, style, 0, 0, width));
 	}
 
 	case DividerElement::Kind::Image: {
@@ -2034,109 +2021,6 @@ double sectionBleed(const Document &document, const Section &section)
 int pictureMargin(const Document &document, const Section &section);
 
 /*
- * The height of every row of one section's list, as the layout pass measured them.
- *
- * Recorded once, when the roll is laid out, and handed back to every chunk of the section that is
- * painted afterwards -- so a chunk skips the rows it cannot see by their heights rather than by
- * laying each of them out again. Without it, a list of four hundred names measured all four hundred
- * once per chunk, which is the cost of the list's length squared moved from painting into measuring.
- * Indexed by entry, or by grid row for a list in columns; the passes walk the rows in the same order
- * because they are the same code.
- */
-struct RowLedger {
-	QVector<int> *record = nullptr;
-	const QVector<int> *replay = nullptr;
-	/* Where this section's own rows start. Past 0 only for a section inside a container. */
-	int base = 0;
-
-	void note(int height) const
-	{
-		if (record)
-			record->append(height);
-	}
-
-	/* The recorded height of a row, or -1 when there is none to hand. */
-	int height(int row) const
-	{
-		return replay && row >= 0 && base + row < replay->size() ? replay->at(base + row) : -1;
-	}
-
-	/*
-	 * A container's ledger is its children's, end to end, each led by two numbers: how many entries
-	 * the child took, and how tall it came out. That is what lets a chunk of a group skip the
-	 * children it cannot see, and a list inside one skip its rows, exactly as at the top level.
-	 * `at` is where the child's stretch starts; a container counts it up from its own base.
-	 */
-	RowLedger open(int at) const
-	{
-		if (!record)
-			return RowLedger{nullptr, replay, at + 2};
-		record->append({0, 0});
-		return RowLedger{record, nullptr, static_cast<int>(record->size())};
-	}
-
-	void close(const RowLedger &child, int height, int *at) const
-	{
-		if (record) {
-			(*record)[child.base - 2] = static_cast<int>(record->size()) - child.base;
-			(*record)[child.base - 1] = height;
-		} else {
-			skim(at);
-		}
-	}
-
-	/* The height recorded for the child whose stretch starts at `*at`, which moves past it; -1 for none. */
-	int skim(int *at) const
-	{
-		if (!replay || *at < 0 || *at + 1 >= replay->size())
-			return -1;
-		const int height = replay->at(*at + 1);
-		*at += 2 + replay->at(*at);
-		return height;
-	}
-};
-
-/*
- * The rows of a list a painter can actually see.
- *
- * A section is painted a chunk at a time, and a list of four hundred names is a section many chunks
- * tall. Painting every row into every chunk -- and leaving the clip to throw nearly all of it away --
- * made a long list cost its length squared. Laying a row out is cheap and painting it is not, so a
- * row is measured first and painted only when it reaches the band the painter can see; every row is
- * still measured, which is what keeps every row below it exactly where it was.
- *
- * The band is the painter's clip grown by everything the section can paint outside a row's own box,
- * so a shadow or an outset reaching in from a row outside it is still drawn. Inactive -- every row
- * reaches -- for a painter with no clip, and for no painter at all.
- */
-struct RowCull {
-	bool active = false;
-	qreal top = 0.0;
-	qreal bottom = 0.0;
-
-	bool reaches(qreal y, qreal height) const { return !active || (y + height >= top && y <= bottom); }
-};
-
-RowCull rowCull(QPainter *painter, const Document &document, const Section &section)
-{
-	if (!painter || !painter->hasClipping())
-		return RowCull();
-
-	const QRectF clip = painter->clipBoundingRect();
-	const qreal pad = pictureMargin(document, section);
-	return RowCull{true, clip.top() - pad, clip.bottom() + pad};
-}
-
-/*
- * Both passes of the layout run through this one function. With `painter` set it draws
- * into the current tile; with `painter` null it only reports the height. `top` is the
- * section's Y position in strip space, which is also painter space -- callers translate
- * the painter by the tile offset before drawing.
- *
- * `boxes`, when given, collects the rectangles things were placed in for the designer's layout
- * overlay. Only the measure pass is ever asked for them -- see BoxCollector.
- */
-/*
  * The part of the canvas a section is laid out in: all of it, a group's box, or a cell of a row.
  * `fill` gives the section the whole of it whatever its own width says -- in a row that width is
  * the cell's share, and has already been spent.
@@ -2162,10 +2046,8 @@ int gridIndex(const Section &section, int row, int column, int rows, int columns
 	return row < (column < full ? rows : rows - 1) ? before + row : count;
 }
 
-int layoutSection(QPainter *painter, const Section &section, const Document &document, const LogoSource &logos,
-		  BridgeArtCache *bridges, DividerArtCache *dividers, int top, BoxCollector *boxes = nullptr,
-		  AnimatedCollector *animated = nullptr, StickyCollector *sticky = nullptr,
-		  const RowLedger &ledger = RowLedger(), CueCollector *cues = nullptr, const Frame &frame = Frame());
+int layoutSection(LayoutNode *out, const Section &section, const Document &document, const Tools &tools, int top,
+		  const Frame &frame = Frame());
 
 /*
  * Lays a container's children out, one under the next, and returns the height they come to.
@@ -2174,93 +2056,88 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
  * -- so a block or a group holds whatever the roll holds and nothing here has to know what any of it
  * is.
  */
-int layoutChildren(QPainter *painter, const Section &parent, const Document &document, const LogoSource &logos,
-		   BridgeArtCache *bridges, DividerArtCache *dividers, int top, BoxCollector *boxes,
-		   AnimatedCollector *animated, StickyCollector *sticky, CueCollector *cues, const Frame &frame,
-		   const RowLedger &ledger = RowLedger())
+int layoutChildren(LayoutNode *out, const Section &parent, const Document &document, const Tools &tools, int top,
+		   const Frame &frame)
 {
-	const bool clipped = painter && painter->hasClipping();
-	const QRectF clip = clipped ? painter->clipBoundingRect() : QRectF();
-
 	int y = top;
-	int at = ledger.base;
 	for (const Section &child : parent.children) {
-		if (!child.visible)
-			continue;
-
-		/* A child the painter cannot reach is known by its recorded height and not laid out at all. */
-		int probe = at;
-		int height = clipped ? ledger.skim(&probe) : -1;
-		if (height >= 0) {
-			const int margin = pictureMargin(document, child);
-			if (y + height + margin >= clip.top() && y - margin <= clip.bottom())
-				height = -1;
-		}
-
-		const RowLedger rows = ledger.open(at);
-		if (height < 0)
-			height = layoutSection(painter, child, document, logos, bridges, dividers, y, boxes, animated,
-					       sticky, rows, cues, frame);
-		ledger.close(rows, height, &at);
-		y += height;
+		if (child.visible)
+			y += layoutSection(out, child, document, tools, y, frame);
 	}
-
 	return y - top;
 }
 
-int layoutSection(QPainter *painter, const Section &section, const Document &document, const LogoSource &logos,
-		  BridgeArtCache *bridges, DividerArtCache *dividers, int top, BoxCollector *boxes,
-		  AnimatedCollector *animated, StickyCollector *sticky, const RowLedger &ledger, CueCollector *cues,
+/*
+ * Lays one section out at `top` and returns its height.
+ *
+ * With `out` it also leaves the section there as a node: its panels, its lines, its logos and the
+ * boxes the overlay outlines, in the order they are painted. With none it only measures, and keeps
+ * nothing.
+ */
+int layoutSection(LayoutNode *out, const Section &section, const Document &document, const Tools &tools, int top,
 		  const Frame &frame)
 {
+	const LogoSource &logos = tools.logos;
+	BridgeArtCache *bridges = tools.bridges;
+	DividerArtCache *dividers = tools.dividers;
 	const int frameX = frame.x;
 	const int frameWidth = frame.width > 0 ? frame.width : document.width;
 
+	LayoutNode node;
+	node.section = &section;
+	LayoutNode *self = out ? &node : nullptr;
+
 	/*
 	 * An Action section is a marker and nothing else: no height, no padding, no panel, no picture.
-	 * Reported before anything below can measure it, so that it cannot take up room by accident.
+	 * Left before anything below can measure it, so that it cannot take up room by accident. A page
+	 * break is a marker too: drawn by the overlay as a line, and read by the pages timeline.
 	 */
 	if (section.type == SectionType::Action || section.type == SectionType::PageBreak) {
-		/* A page break is a marker too: drawn by the overlay as a line, and read by the pages timeline. */
-		if (boxes && boxes->boxes)
-			boxes->boxes->append(
-				LayoutBox{LayoutBox::Kind::Action, boxes->section, QRectF(frameX, top, frameWidth, 0)});
-		if (cues && section.type == SectionType::Action)
-			cues->add(section, top);
+		if (self) {
+			node.rect = QRectF(frameX, top, frameWidth, 0);
+			node.box = static_cast<int>(LayoutBox::Kind::Action);
+			out->children.push_back(std::move(node));
+		}
 		return 0;
 	}
 
-	/* Reads as one call at every site whether or not anyone is collecting. */
-	const auto record = [boxes](LayoutBox::Kind kind, const QRectF &rect) {
-		if (boxes)
-			boxes->add(kind, rect);
+	/* Nothing was placed in an empty rectangle, so there is nothing to outline: an empty entry, a missing logo. */
+	const auto record = [self](LayoutBox::Kind kind, const QRectF &rect) {
+		if (!self || rect.width() <= 0.0 || rect.height() <= 0.0)
+			return;
+		LayoutNode leaf;
+		leaf.rect = rect;
+		leaf.box = static_cast<int>(kind);
+		self->children.push_back(std::move(leaf));
 	};
 
 	/*
-	 * Every logo goes through here: it is what keeps the overlay's box and the animated logo's
-	 * hole in agreement, since neither can be reported without the other.
+	 * Every logo goes through here: drawn, outlined, and -- animated -- remembered, so the overlay's
+	 * box, the picture and the hole an animation plays in cannot disagree. Resolved again when it is
+	 * painted, through the painter's own cache, which is what notes the file a picture depends on.
 	 */
-	const auto recordLogo = [&record, animated](const LogoArt &art, const LogoRef &ref, const QRect &box,
-						    const TextStyle &ink) {
+	const auto recordLogo = [self, &record](const LogoArt &art, const LogoRef &ref, const QRect &box,
+						const TextStyle &ink, bool paint = true) {
+		if (!self || box.isEmpty())
+			return;
+		if (paint) {
+			self->draw(QRectF(box), [=](QPainter *painter, const Tools &with) {
+				paintLogo(painter, with.logos.resolve(ref), box, ink, ref.playback);
+			});
+		}
 		record(LayoutBox::Kind::Logo, QRectF(box));
-		if (animated)
-			animated->add(art, ref, box, ink);
+		if (art.isAnimated())
+			self->children.back().logo = std::make_shared<LogoUse>(LogoUse{art, ref, ink});
 	};
 
 	/*
-	 * The section's box: a share of the canvas width, placed within it by `sectionAlign`, with
+	 * The section's box: a share of the frame's width, placed within it by `sectionAlign`, with
 	 * `marginX` taken off each of the box's own edges. A margin alone can only ever center the
 	 * content, since it insets both sides equally; the box is what lets a section sit against
 	 * one edge of the canvas with the margin still holding it clear of that edge.
 	 *
-	 * At the defaults -- the full width, centered -- the box is the canvas and this is exactly
-	 * the inset from both edges that it has always been.
-	 */
-	/*
-	 * A sticky block is the exception: it spans the canvas whatever these say, because what it
-	 * holds is whole sections and each of them carries a box of its own. Two nested shares of the
-	 * width would be two settings for one thing, and the inner one is the one that can already
-	 * say everything the outer one could.
+	 * A sticky block is the exception: it spans its frame whatever these say, because what it
+	 * holds is whole sections and each of them carries a box of its own.
 	 */
 	const bool spansCanvas = section.type == SectionType::StickyBlock;
 
@@ -2272,8 +2149,8 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 	/*
 	 * The nudge is added to the content's left edge and taken out of nothing: the whole of what
 	 * the section draws slides with it, keeping the arrangement inside the box rather than
-	 * reflowing into a narrower one. A block spans the canvas and its children carry offsets of
-	 * their own, so it takes none of its own -- see Section::contentOffsetX.
+	 * reflowing into a narrower one. A block's children carry offsets of their own, so it takes
+	 * none of its own -- see Section::contentOffsetX.
 	 */
 	const int contentX = spansCanvas ? frameX : boxX + section.marginX + section.contentOffsetX;
 	const int contentWidth = spansCanvas ? frameWidth : std::max(1, qRound(boxWidth) - section.marginX * 2);
@@ -2281,26 +2158,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 	/* Resolved once here so nothing below can accidentally bypass a preset binding. */
 	const TextStyle &style = document.effectiveStyle(section);
 
-	const SectionPanels panels(painter, document, section, logos.stills);
-	const RowCull cull = rowCull(painter, document, section);
-
-	/*
-	 * The section's own panel, which sits behind everything below and therefore has to go down
-	 * before any of it -- and needs the section's finished height, which is not known until all of
-	 * it has been laid out. So the section measures itself once and then draws.
-	 *
-	 * The recursion terminates on the painter: the measuring call passes none, and a call with no
-	 * painter paints no panel and so never measures again. It costs a second pass over one
-	 * section, and only over a section that has actually been given a panel.
-	 *
-	 * A sticky block is the exception. It leaves a hole in the strip rather than drawing into it,
-	 * so a panel painted here would be a card hanging in the roll where the block used to be; its
-	 * panel goes into the block's own picture instead, down in the branch below.
-	 */
-	if (section.type != SectionType::StickyBlock && panels.wants(BackgroundSlot::Section)) {
-		const int measured = layoutSection(nullptr, section, document, logos, bridges, dividers, top);
-		panels.paint(BackgroundSlot::Section, QRectF(boxX, top, boxWidth, measured));
-	}
+	const SectionPanels panels(self, document, section);
 
 	int y = top + section.paddingTop;
 	const int contentTop = y;
@@ -2319,93 +2177,32 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		/*
 		 * The block takes up its slot in the roll exactly as its content would have inline, so
 		 * everything above and below it sits where it always did and the slot goes on scrolling
-		 * after the block has detached from it. What it does *not* do is draw into the roll: with
-		 * a painter this leaves the slot empty, and the block is a layer of its own -- see
-		 * paintBlockPicture, which is what draws it.
-		 *
-		 * Its children report their animated logos as the block's, so that they are drawn over
-		 * the block's picture wherever the block goes rather than over the slot it left behind.
+		 * after the block has detached from it. What it does *not* do is draw into the roll: its
+		 * node is marked as a block, which the picture around it steps over and which is painted
+		 * as a picture of its own -- panel first, under everything the block holds.
 		 */
-		/*
-		 * The block's place among the placements is taken before its children are laid out, so that
-		 * a block inside it can name it as the block it rides with.
-		 */
-		const int index = sticky && sticky->placements ? static_cast<int>(sticky->placements->size()) : -1;
-		if (index >= 0)
-			sticky->placements->append(StickyBlockPlacement());
-		StickyCollector inner{index >= 0 ? sticky->placements : nullptr, index >= 0 ? sticky->section : -1,
-				      index};
-
-		AnimatedCollector blockLogos;
-		AnimatedCollector *childLogos = nullptr;
-		if (animated && index >= 0) {
-			blockLogos = AnimatedCollector{animated->placements, animated->section, index};
-			childLogos = &blockLogos;
-		}
-
-		/* Markers inside a block travel with the block, measured from its slot like its logos. */
-		CueCollector blockCues;
-		CueCollector *childCues = nullptr;
-		if (cues && index >= 0) {
-			blockCues = CueCollector{cues->placements, cues->section, index, y};
-			childCues = &blockCues;
-		}
-
-		const int cuesBefore = childCues ? static_cast<int>(childCues->placements->size()) : 0;
-		const int height = layoutChildren(nullptr, section, document, logos, bridges, dividers, y, boxes,
-						  childLogos, index >= 0 ? &inner : nullptr, childCues, frame);
-
-		/*
-		 * A block that holds nothing but markers has no slot and is never placed, so there is no
-		 * block for them to travel with: they go with the roll instead, from where the block was.
-		 */
-		if (childCues && height <= 0) {
-			for (int i = cuesBefore; i < childCues->placements->size(); ++i) {
-				ActionCuePlacement &cue = (*childCues->placements)[i];
-				cue.block = sticky->parent;
-				cue.top += y;
-			}
+		LayoutNode block;
+		block.section = &section;
+		block.block = true;
+		const int height = layoutChildren(self ? &block : nullptr, section, document, tools, y, frame);
+		if (self) {
+			const QRectF slot(frameX, y, frameWidth, height);
+			block.rect = slot;
+			block.paint = [slot, &section, &document](QPainter *self, const Tools &with) {
+				paintBackgroundPanel(self,
+						     document.effectiveBackground(section, BackgroundSlot::Section),
+						     slot, with.logos.stills);
+			};
+			self->children.push_back(std::move(block));
 		}
 		record(LayoutBox::Kind::Sticky, QRectF(frameX, y, frameWidth, height));
-
-		/* Nothing inside a block with no height can have been placed after it, so it is the last. */
-		if (index >= 0 && height <= 0)
-			sticky->placements->removeLast();
-
-		if (index >= 0 && height > 0) {
-			/*
-			 * The picture is grown at top and bottom by whatever the block and its children can
-			 * paint outside the slot -- a shadow cast by the first or last child, the panel's
-			 * outset. Unlike a section, whose neighbors' pictures would catch it anyway, there is
-			 * nothing outside this picture to catch it in.
-			 */
-			StickyBlockPlacement placement;
-			placement.rect = QRectF(0, y, document.width, height);
-			placement.source = &section;
-			placement.section = sticky->section;
-			placement.parent = sticky->parent;
-			placement.frameX = frameX;
-			placement.frameWidth = frameWidth;
-			placement.entrance = section.stickyEntrance;
-			placement.fadeIn = section.stickyFadeIn;
-			placement.anchor = section.stickyAnchor;
-			placement.canvasPosition = section.stickyCanvasPosition;
-			placement.offset = section.stickyOffset;
-			placement.hold = section.stickyHold;
-			placement.holdForever = section.stickyHoldForever;
-			placement.release = section.stickyRelease;
-			placement.margin = qCeil(sectionBleed(document, section));
-			(*sticky->placements)[index] = placement;
-		}
-
 		y += height;
 		break;
 	}
 
 	case SectionType::Group:
 		/* A folder: its children one under the next, inside whatever box the group was given. */
-		y += layoutChildren(painter, section, document, logos, bridges, dividers, y, boxes, animated, sticky,
-				    cues, Frame{contentX, contentWidth}, ledger);
+		y += layoutChildren(self, section, document, tools, y, Frame{contentX, contentWidth});
 		break;
 
 	case SectionType::Row: {
@@ -2419,56 +2216,30 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			if (!child.visible)
 				continue;
 			if (child.type == SectionType::Action || child.type == SectionType::PageBreak) {
-				layoutSection(nullptr, child, document, logos, bridges, dividers, y, nullptr, nullptr,
-					      nullptr, RowLedger(), cues);
+				layoutSection(self, child, document, tools, y, Frame{contentX, contentWidth});
 				continue;
 			}
 			cells.append(&child);
 			weights += std::max(0.01, child.sectionWidth);
 		}
-		if (cells.isEmpty())
-			break;
 
+		/* Every cell is laid out once, at the row's top; one that sits lower is moved there whole. */
 		const double room = std::max(1.0, contentWidth - (cells.size() - 1.0) * section.columnGap);
-		QVector<Frame> frames;
+		const size_t first = self ? self->children.size() : 0;
+		QVector<int> heights;
+		int rowHeight = 0;
 		double used = 0.0;
 		for (const Section *cell : std::as_const(cells)) {
 			const double share = std::max(0.01, cell->sectionWidth) / weights * room;
-			frames.append(Frame{contentX + qRound(used + frames.size() * section.columnGap),
-					    std::max(1, qRound(share)), true});
+			const Frame cellFrame{contentX + qRound(used + heights.size() * section.columnGap),
+					      std::max(1, qRound(share)), true};
 			used += share;
+			heights.append(layoutSection(self, *cell, document, tools, y, cellFrame));
+			rowHeight = std::max(rowHeight, heights.last());
 		}
-
-		/*
-		 * Cells lined up at the top need no height but their own, so they are laid out once. Any
-		 * other alignment needs every height first: read back from the ledger when a chunk is being
-		 * painted, measured otherwise.
-		 */
-		const bool aligned = section.cellAlign != StickyAnchor::Top;
-		QVector<int> heights(cells.size(), 0);
-		int rowHeight = 0;
-		for (int i = 0, peek = ledger.base; aligned && i < cells.size(); ++i) {
-			const int known = ledger.skim(&peek);
-			heights[i] = known >= 0 ? known
-						: layoutSection(nullptr, *cells.at(i), document, logos, bridges,
-								dividers, y, nullptr, nullptr, nullptr, RowLedger(),
-								nullptr, frames.at(i));
-			rowHeight = std::max(rowHeight, heights.at(i));
-		}
-
-		/* The pass that draws, reports and records -- and, for cells at the top, measures as well. */
-		if (!aligned || painter || boxes || animated || sticky || cues || ledger.record) {
-			for (int i = 0, at = ledger.base; i < cells.size(); ++i) {
-				const int cellTop = y + qRound((rowHeight - heights.at(i)) *
-							       stickyAnchorFraction(section.cellAlign));
-				const RowLedger rows = ledger.open(at);
-				const int height = layoutSection(painter, *cells.at(i), document, logos, bridges,
-								 dividers, aligned ? cellTop : y, boxes, animated,
-								 sticky, rows, cues, frames.at(i));
-				ledger.close(rows, height, &at);
-				if (!aligned)
-					rowHeight = std::max(rowHeight, height);
-			}
+		for (int i = 0; self && i < cells.size(); ++i) {
+			self->children[first + i].shift.setY(
+				qRound((rowHeight - heights.at(i)) * stickyAnchorFraction(section.cellAlign)));
 		}
 		y += rowHeight;
 		break;
@@ -2501,13 +2272,13 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		}
 
 		/* One row, laid out and -- with a target -- drawn; `entry` null is the header row. */
-		const auto layoutRow = [&](QPainter *target, const Entry *entry, int rowTop) {
+		const auto layoutRow = [&](LayoutNode *target, const Entry *entry, int rowTop) {
 			int height = 0;
 			for (int i = 0; i < columns.size(); ++i) {
 				const QString &text = entry ? entry->cell(i) : columns.at(i).header;
 				const int cell = layoutText(target, text, entry ? cellStyles.at(i) : headerStyles.at(i),
 							    cells.at(i).x(), rowTop, cells.at(i).width());
-				if (target == painter)
+				if (target)
 					record(LayoutBox::Kind::Text,
 					       QRectF(cells.at(i).x(), rowTop, cells.at(i).width(), cell));
 				height = std::max(height, cell);
@@ -2517,7 +2288,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		const auto paintedRow = [&](BackgroundSlot slot, const Entry *entry) {
 			if (panels.wants(slot))
 				panels.paint(slot, QRectF(contentX, y, contentWidth, layoutRow(nullptr, entry, y)));
-			return layoutRow(painter, entry, y);
+			return layoutRow(self, entry, y);
 		};
 
 		const bool headed = section.tableHeader &&
@@ -2528,16 +2299,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 
 		for (int index = 0; index < section.entries.size(); ++index) {
 			const Entry &entry = section.entries.at(index);
-			if (cull.active) {
-				const int known = ledger.height(index);
-				const int measured = known >= 0 ? known : layoutRow(nullptr, &entry, y);
-				if (!cull.reaches(y, measured)) {
-					y += measured + section.entryGap;
-					continue;
-				}
-			}
 			const int height = paintedRow(panels.entrySlot(index), &entry);
-			ledger.note(height);
 			y += height + section.entryGap;
 		}
 		if (headed || !section.entries.isEmpty())
@@ -2548,48 +2310,55 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 	case SectionType::SectionDivider: {
 		const DividerLayout divider = layoutDivider(section, style, logos, dividers, contentX, y, contentWidth);
 
-		if (painter && divider.height > 0.0) {
-			const QRectF fillBox = divider.box;
+		if (self && divider.height > 0.0) {
+			self->draw(QRectF(contentX, y, contentWidth, divider.height),
+				   [=, &section, &document](QPainter *painter, const Tools &with) {
+					   const DividerLayout divider = layoutDivider(section, style, with.logos,
+										       with.dividers, contentX, y,
+										       contentWidth);
+					   const QRectF fillBox = divider.box;
 
-			/*
+					   /*
 			 * The divider's own panel, over the box its artwork occupies rather than the
 			 * section's -- which is the narrower and shorter of the two, since a divider set
 			 * shorter than its section sits inside it. Down before the art, so a rule drawn on
 			 * a band reads as being on it.
 			 */
-			panels.paint(BackgroundSlot::Divider, fillBox);
+					   panels.paint(BackgroundSlot::Divider, fillBox);
 
-			/*
+					   /*
 			 * The artwork takes the bridge's ink override, because "color the art
 			 * apart from the words" is one want with two names: a divider whose rule
 			 * carries the title's gold sweep while its own label stays white is the
 			 * same edit as yellow leader dots under white names.
 			 */
-			paintDividerArt(painter, divider.art, section.divider.tint,
-					document.effectiveBridgeStyle(section), dividers, fillBox);
+					   paintDividerArt(painter, divider.art, section.divider.tint,
+							   document.effectiveBridgeStyle(section), with.dividers,
+							   fillBox);
 
-			/*
+					   /*
 			 * A word and a mark in a divider go through the very helpers that draw a
 			 * section's own title and its own logo, so they pick up the style's gradient,
 			 * outline and shadow without a second implementation of any of it.
 			 */
-			for (const DividerLayout::TextPiece &piece : divider.texts) {
-				const TurnedPainter turned(painter, piece.rect, piece.rotation);
-				layoutText(painter, piece.text,
-					   piece.ownColor ? dividerInkIn(style, piece.color) : style, piece.rect.left(),
-					   piece.rect.top(), piece.rect.width());
-			}
+					   for (const DividerLayout::TextPiece &piece : divider.texts) {
+						   const TurnedPainter turned(painter, piece.rect, piece.rotation);
+						   layoutText(painter, piece.text,
+							      piece.ownColor ? dividerInkIn(style, piece.color) : style,
+							      piece.rect.left(), piece.rect.top(), piece.rect.width());
+					   }
 
-			for (const DividerLayout::LogoPiece &piece : divider.logos) {
-				const TurnedPainter turned(painter, piece.rect, piece.rotation);
-				paintLogo(painter, piece.art, piece.rect, style, piece.ref.playback);
-			}
+					   for (const DividerLayout::LogoPiece &piece : divider.logos) {
+						   const TurnedPainter turned(painter, piece.rect, piece.rotation);
+						   paintLogo(painter, piece.art, piece.rect, style, piece.ref.playback);
+					   }
+				   });
 		}
 
 		for (const DividerLayout::TextPiece &piece : divider.texts)
 			record(LayoutBox::Kind::Text, piece.rect);
 		for (const DividerLayout::LogoPiece &piece : divider.logos)
-			recordLogo(piece.art, piece.ref, piece.rect, style);
+			recordLogo(piece.art, piece.ref, piece.rect, style, false);
 
 		if (divider.height > 0.0)
 			record(LayoutBox::Kind::Divider, divider.box);
@@ -2601,12 +2370,12 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 	case SectionType::Header: {
 		/* Measured before it is drawn only when there is a panel to go under it; see SectionPanels. */
 		if (panels.wants(BackgroundSlot::Title)) {
-			const int measured = layoutText(nullptr, section.text, style, contentX, y, contentWidth);
+			const int measured = layoutText(kMeasure, section.text, style, contentX, y, contentWidth);
 			if (measured > 0)
 				panels.paint(BackgroundSlot::Title, QRectF(contentX, y, contentWidth, measured));
 		}
 
-		const int height = layoutText(painter, section.text, style, contentX, y, contentWidth);
+		const int height = layoutText(self, section.text, style, contentX, y, contentWidth);
 		record(LayoutBox::Kind::Text, QRectF(contentX, y, contentWidth, height));
 		y += height;
 		break;
@@ -2620,9 +2389,8 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		 * geometry, so `subtitleGap`, `subtitleFirst` and the empty-line courtesy come across
 		 * whole rather than being written a second time and drifting from it.
 		 */
-		y += layoutTitleSubtitle(painter, section, style, document.effectiveSecondaryStyle(section),
-					 section.text, section.secondaryText, contentX, y, contentWidth, record,
-					 &panels);
+		y += layoutTitleSubtitle(self, section, style, document.effectiveSecondaryStyle(section), section.text,
+					 section.secondaryText, contentX, y, contentWidth, record, &panels);
 		break;
 	}
 
@@ -2638,7 +2406,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		 * takes it wider when that is what is wanted.
 		 */
 		panels.paint(BackgroundSlot::Logo, QRectF(box));
-		paintLogo(painter, art, box, style, section.logo.playback);
 		recordLogo(art, section.logo, box, style);
 		y += size.height();
 		break;
@@ -2675,7 +2442,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		 * height is: the boxes are recorded by the placing pass below, at the top the row
 		 * actually gives it.
 		 */
-		const int textHeight = layoutTitleSubtitle(nullptr, section, style, subtitleStyle, section.text,
+		const int textHeight = layoutTitleSubtitle(kMeasure, section, style, subtitleStyle, section.text,
 							   subtitle, 0, 0, row.textWidth, kIgnoreBoxes);
 		const int rowHeight = std::max(logoSize.height(), textHeight);
 		const qreal textTop = y + (rowHeight - textHeight) / 2.0;
@@ -2683,11 +2450,10 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		/* The logo and the text block are centered against each other within the row. */
 		const QRect logoBox(QPoint(qRound(row.logoX), y + (rowHeight - logoSize.height()) / 2), logoSize);
 		panels.paint(BackgroundSlot::Logo, QRectF(logoBox));
-		paintLogo(painter, art, logoBox, style, section.logo.playback);
 		recordLogo(art, section.logo, logoBox, style);
 
 		/* Records the box of each line it actually draws, so the overlay is the stack's own. */
-		layoutTitleSubtitle(painter, section, style, subtitleStyle, section.text, subtitle, row.textX, textTop,
+		layoutTitleSubtitle(self, section, style, subtitleStyle, section.text, subtitle, row.textX, textTop,
 				    row.textWidth, record, &panels);
 
 		if (section.logoPlacement == LogoPlacement::Bridged) {
@@ -2721,7 +2487,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			 * how tall a bridge draws depends on what it is made of.
 			 */
 			if (panels.wants(BackgroundSlot::Bridge)) {
-				const int measured = paintBridge(nullptr, bridge, section, bridgeStyle, bridges,
+				const int measured = paintBridge(kMeasure, bridge, section, bridgeStyle, bridges,
 								 row.bridgeX, bridgeTop, row.bridgeWidth);
 				if (measured > 0) {
 					panels.paint(BackgroundSlot::Bridge,
@@ -2729,8 +2495,8 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				}
 			}
 
-			const int bridgeHeight = paintBridge(painter, bridge, section, bridgeStyle, bridges,
-							     row.bridgeX, bridgeTop, row.bridgeWidth);
+			const int bridgeHeight = paintBridge(self, bridge, section, bridgeStyle, bridges, row.bridgeX,
+							     bridgeTop, row.bridgeWidth);
 			record(LayoutBox::Kind::Bridge, QRectF(row.bridgeX, bridgeTop, row.bridgeWidth, bridgeHeight));
 		}
 
@@ -2816,27 +2582,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				return rowHeight;
 			};
 
-			if (cull.active) {
-				const int known = ledger.height(index);
-				const int measured =
-					known >= 0
-						? known
-						: rowExtent(layoutTitleSubtitle(nullptr, section, *left.style,
-										*left.subtitleStyle, *left.text,
-										*left.subtitle, row.leftX, leftTop,
-										row.leftWidth, kIgnoreBoxes),
-							    layoutTitleSubtitle(nullptr, section, *right.style,
-										*right.subtitleStyle, *right.text,
-										*right.subtitle, row.rightX, rightTop,
-										row.rightWidth, kIgnoreBoxes),
-							    paintBridge(nullptr, bridge, section, bridgeStyle, bridges,
-									row.bridgeX, bridgeTop, row.bridgeWidth));
-				if (!cull.reaches(y, measured)) {
-					y += measured + section.entryGap;
-					continue;
-				}
-			}
-
 			/*
 			 * The row's panel spans the section's full width rather than hugging the two
 			 * texts: what a striped list is striping is the row, and a band that stopped at
@@ -2845,13 +2590,13 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			const BackgroundSlot entrySlot = panels.entrySlot(index);
 			if (panels.wants(entrySlot)) {
 				const int measured = rowExtent(
-					layoutTitleSubtitle(nullptr, section, *left.style, *left.subtitleStyle,
+					layoutTitleSubtitle(kMeasure, section, *left.style, *left.subtitleStyle,
 							    *left.text, *left.subtitle, row.leftX, leftTop,
 							    row.leftWidth, kIgnoreBoxes),
-					layoutTitleSubtitle(nullptr, section, *right.style, *right.subtitleStyle,
+					layoutTitleSubtitle(kMeasure, section, *right.style, *right.subtitleStyle,
 							    *right.text, *right.subtitle, row.rightX, rightTop,
 							    row.rightWidth, kIgnoreBoxes),
-					paintBridge(nullptr, bridge, section, bridgeStyle, bridges, row.bridgeX,
+					paintBridge(kMeasure, bridge, section, bridgeStyle, bridges, row.bridgeX,
 						    bridgeTop, row.bridgeWidth));
 
 				panels.paint(entrySlot,
@@ -2859,7 +2604,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			}
 
 			if (panels.wants(BackgroundSlot::Bridge)) {
-				const int measured = paintBridge(nullptr, bridge, section, bridgeStyle, bridges,
+				const int measured = paintBridge(kMeasure, bridge, section, bridgeStyle, bridges,
 								 row.bridgeX, bridgeTop, row.bridgeWidth);
 				if (measured > 0) {
 					panels.paint(BackgroundSlot::Bridge,
@@ -2880,7 +2625,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				if (!panels.wants(slot))
 					return;
 
-				const int measured = layoutTitleSubtitle(nullptr, section, *side.style,
+				const int measured = layoutTitleSubtitle(kMeasure, section, *side.style,
 									 *side.subtitleStyle, *side.text,
 									 *side.subtitle, sideX, sideTop, sideWidth,
 									 kIgnoreBoxes);
@@ -2895,19 +2640,18 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			 * Both sides go through the pair helper whether or not they carry a subtitle,
 			 * which is what records their text boxes as well as drawing them.
 			 */
-			const int leftHeight = layoutTitleSubtitle(painter, section, *left.style, *left.subtitleStyle,
+			const int leftHeight = layoutTitleSubtitle(self, section, *left.style, *left.subtitleStyle,
 								   *left.text, *left.subtitle, row.leftX, leftTop,
 								   row.leftWidth, record);
-			const int rightHeight = layoutTitleSubtitle(painter, section, *right.style,
-								    *right.subtitleStyle, *right.text, *right.subtitle,
-								    row.rightX, rightTop, row.rightWidth, record);
-			const int bridgeHeight = paintBridge(painter, bridge, section, bridgeStyle, bridges,
-							     row.bridgeX, bridgeTop, row.bridgeWidth);
+			const int rightHeight = layoutTitleSubtitle(self, section, *right.style, *right.subtitleStyle,
+								    *right.text, *right.subtitle, row.rightX, rightTop,
+								    row.rightWidth, record);
+			const int bridgeHeight = paintBridge(self, bridge, section, bridgeStyle, bridges, row.bridgeX,
+							     bridgeTop, row.bridgeWidth);
 
 			record(LayoutBox::Kind::Bridge, QRectF(row.bridgeX, bridgeTop, row.bridgeWidth, bridgeHeight));
 
 			const int rowHeight = rowExtent(leftHeight, rightHeight, bridgeHeight);
-			ledger.note(rowHeight);
 			y += rowHeight + section.entryGap;
 		}
 
@@ -2921,26 +2665,15 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			const Entry &entry = section.entries.at(index);
 			const qreal x = indentedX(section, entry, contentX);
 
-			if (cull.active) {
-				const int known = ledger.height(index);
-				const int measured =
-					known >= 0 ? known : layoutText(nullptr, entry.text, style, x, y, contentWidth);
-				if (!cull.reaches(y, measured)) {
-					y += measured + section.entryGap;
-					continue;
-				}
-			}
-
 			const BackgroundSlot entrySlot = panels.entrySlot(index);
 			if (panels.wants(entrySlot)) {
-				const int measured = layoutText(nullptr, entry.text, style, x, y, contentWidth);
+				const int measured = layoutText(kMeasure, entry.text, style, x, y, contentWidth);
 				if (measured > 0)
 					panels.paint(entrySlot, QRectF(x, y, contentWidth, measured));
 			}
 
-			const int height = layoutText(painter, entry.text, style, x, y, contentWidth);
+			const int height = layoutText(self, entry.text, style, x, y, contentWidth);
 			record(LayoutBox::Kind::Text, QRectF(x, y, contentWidth, height));
-			ledger.note(height);
 			y += height;
 			y += section.entryGap;
 		}
@@ -2956,36 +2689,22 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			const Entry &entry = section.entries.at(index);
 			const qreal x = indentedX(section, entry, contentX);
 
-			if (cull.active) {
-				const int known = ledger.height(index);
-				const int measured = known >= 0 ? known
-								: layoutTitleSubtitle(nullptr, section, style,
-										      subtitleStyle, entry.text,
-										      entry.secondaryText, x, y,
-										      contentWidth, kIgnoreBoxes);
-				if (!cull.reaches(y, measured)) {
-					y += measured + section.entryGap;
-					continue;
-				}
-			}
-
 			/*
 			 * The entry's panel goes behind the whole pair; the Title and Subtitle panels go
 			 * behind its two lines, which the pair helper puts down as it places each of them.
 			 */
 			const BackgroundSlot entrySlot = panels.entrySlot(index);
 			if (panels.wants(entrySlot)) {
-				const int measured = layoutTitleSubtitle(nullptr, section, style, subtitleStyle,
+				const int measured = layoutTitleSubtitle(kMeasure, section, style, subtitleStyle,
 									 entry.text, entry.secondaryText, x, y,
 									 contentWidth, kIgnoreBoxes);
 				if (measured > 0)
 					panels.paint(entrySlot, QRectF(x, y, contentWidth, measured));
 			}
 
-			const int height = layoutTitleSubtitle(painter, section, style, subtitleStyle, entry.text,
+			const int height = layoutTitleSubtitle(self, section, style, subtitleStyle, entry.text,
 							       entry.secondaryText, x, y, contentWidth, record,
 							       &panels);
-			ledger.note(height);
 			y += height;
 			y += section.entryGap;
 		}
@@ -3003,11 +2722,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 					     alignOffset(style.align, contentWidth, size.width()));
 			const QRect box(QPoint(x, y), size);
 
-			if (!cull.reaches(y, size.height())) {
-				y += size.height() + section.entryGap;
-				continue;
-			}
-
 			/*
 			 * Two panels that mean two different things: the entry's runs the width of the
 			 * list, so a striped run of sponsors reads as rows, while the logo's hugs the
@@ -3017,7 +2731,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				     QRectF(indentedX(section, entry, contentX), y, contentWidth, size.height()));
 			panels.paint(BackgroundSlot::Logo, QRectF(box));
 
-			paintLogo(painter, art, box, style, entry.logo.playback);
 			recordLogo(art, entry.logo, box, style);
 			y += size.height() + section.entryGap;
 		}
@@ -3037,15 +2750,15 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			const QString &paragraph = paragraphs.at(index);
 
 			if (panels.wants(BackgroundSlot::Title)) {
-				const int measured = layoutParagraph(nullptr, paragraph, style, section.justifyText,
+				const int measured = layoutParagraph(kMeasure, paragraph, style, section.justifyText,
 								     contentX, y, contentWidth);
 				if (measured > 0)
 					panels.paint(BackgroundSlot::Title,
 						     QRectF(contentX, y, contentWidth, measured));
 			}
 
-			const int height = layoutParagraph(painter, paragraph, style, section.justifyText, contentX, y,
-							   contentWidth);
+			const int height =
+				layoutParagraph(self, paragraph, style, section.justifyText, contentX, y, contentWidth);
 			record(LayoutBox::Kind::Text, QRectF(contentX, y, contentWidth, height));
 			y += height;
 			if (index + 1 < paragraphs.size())
@@ -3069,41 +2782,44 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 
 		panels.paint(BackgroundSlot::Logo, QRectF(code.plate));
 
-		if (painter) {
-			painter->save();
-			painter->setRenderHint(QPainter::Antialiasing);
-			if (matrix.isEmpty()) {
-				/* Nothing to encode yet: the same dashed slot a logo with no file draws. */
-				QPen pen(QColor(160, 160, 160, 180));
-				pen.setStyle(Qt::DashLine);
-				pen.setWidth(2);
-				painter->setPen(pen);
-				painter->setBrush(Qt::NoBrush);
-				painter->drawRect(code.plate.adjusted(1, 1, -1, -1));
-			} else {
-				painter->setPen(Qt::NoPen);
-				if (section.qrBackground.alpha() > 0) {
-					const qreal radius = std::clamp(design.plateRadius, 0.0, side / 2.0);
-					painter->setBrush(section.qrBackground);
-					painter->drawRoundedRect(QRectF(code.plate), radius, radius);
-				}
+		if (self) {
+			self->draw(QRectF(code.plate), [=, &section](QPainter *painter, const Tools &) {
+				painter->save();
+				painter->setRenderHint(QPainter::Antialiasing);
+				if (matrix.isEmpty()) {
+					/* Nothing to encode yet: the same dashed slot a logo with no file draws. */
+					QPen pen(QColor(160, 160, 160, 180));
+					pen.setStyle(Qt::DashLine);
+					pen.setWidth(2);
+					painter->setPen(pen);
+					painter->setBrush(Qt::NoBrush);
+					painter->drawRect(code.plate.adjusted(1, 1, -1, -1));
+				} else {
+					painter->setPen(Qt::NoPen);
+					if (section.qrBackground.alpha() > 0) {
+						const qreal radius = std::clamp(design.plateRadius, 0.0, side / 2.0);
+						painter->setBrush(section.qrBackground);
+						painter->drawRoundedRect(QRectF(code.plate), radius, radius);
+					}
 
-				/*
+					/*
 				 * One brush for the whole code, so a gradient sweeps across it as one picture
 				 * rather than restarting in every square.
 				 */
-				const QBrush ink = design.fill == TextFill::Solid
-							   ? QBrush(section.qrForeground)
-							   : gradientBrush(design.gradient,
-									   design.fill == TextFill::RadialGradient,
-									   QRectF(code.code));
-				painter->fillPath(code.ink, ink);
-				painter->fillPath(code.eyeFrames,
-						  design.eyeColors ? QBrush(design.eyeFrameColor) : ink);
-				painter->fillPath(code.eyePupils,
-						  design.eyeColors ? QBrush(design.eyePupilColor) : ink);
-			}
-			painter->restore();
+					const QBrush ink =
+						design.fill == TextFill::Solid
+							? QBrush(section.qrForeground)
+							: gradientBrush(design.gradient,
+									design.fill == TextFill::RadialGradient,
+									QRectF(code.code));
+					painter->fillPath(code.ink, ink);
+					painter->fillPath(code.eyeFrames,
+							  design.eyeColors ? QBrush(design.eyeFrameColor) : ink);
+					painter->fillPath(code.eyePupils,
+							  design.eyeColors ? QBrush(design.eyePupilColor) : ink);
+				}
+				painter->restore();
+			});
 		}
 
 		record(LayoutBox::Kind::Logo, QRectF(code.plate));
@@ -3121,7 +2837,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 					code.logo.top() + (code.logo.height() - size.height()) / 2, size.width(),
 					size.height());
 			const TextStyle plain;
-			paintLogo(painter, art, box, plain, ref.playback);
 			recordLogo(art, ref, box, plain);
 		}
 
@@ -3131,12 +2846,12 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 			y += section.logoGap;
 			if (panels.wants(BackgroundSlot::Title)) {
 				const int measured =
-					layoutText(nullptr, section.text, style, contentX, y, contentWidth);
+					layoutText(kMeasure, section.text, style, contentX, y, contentWidth);
 				if (measured > 0)
 					panels.paint(BackgroundSlot::Title,
 						     QRectF(contentX, y, contentWidth, measured));
 			}
-			const int height = layoutText(painter, section.text, style, contentX, y, contentWidth);
+			const int height = layoutText(self, section.text, style, contentX, y, contentWidth);
 			record(LayoutBox::Kind::Text, QRectF(contentX, y, contentWidth, height));
 			y += height;
 		}
@@ -3216,7 +2931,7 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		 * paints no panel, so asking a cell's height ahead of drawing it changes nothing on screen.
 		 */
 		const auto layoutCell = [&](const Entry &entry, int x, int top, int band, bool draw) -> int {
-			QPainter *target = draw ? painter : nullptr;
+			LayoutNode *target = draw ? self : nullptr;
 			const SectionPanels *cellPanels = draw ? &panels : nullptr;
 
 			if (stacks) {
@@ -3243,8 +2958,8 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 					const BackgroundSlot slot = line == 0 ? BackgroundSlot::Title
 									      : BackgroundSlot::Subtitle;
 					if (cellPanels && cellPanels->wants(slot)) {
-						const int measured = layoutText(nullptr, text, *styles[line], x, cursor,
-										columnWidth);
+						const int measured = layoutText(kMeasure, text, *styles[line], x,
+										cursor, columnWidth);
 						if (measured > 0)
 							cellPanels->paint(slot,
 									  QRectF(x, cursor, columnWidth, measured));
@@ -3268,7 +2983,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 
 				if (draw) {
 					panels.paint(BackgroundSlot::Logo, QRectF(box));
-					paintLogo(painter, art, box, style, entry.logo.playback);
 					recordLogo(art, entry.logo, box, style);
 				}
 
@@ -3278,10 +2992,10 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 					return band;
 
 				const int textTop = top + band + (band > 0 ? section.logoGap : 0);
-				const int textHeight = draw ? layoutTitleSubtitle(painter, section, style, secondStyle,
+				const int textHeight = draw ? layoutTitleSubtitle(self, section, style, secondStyle,
 										  entry.text, entry.secondaryText, x,
 										  textTop, columnWidth, record, &panels)
-							    : layoutTitleSubtitle(nullptr, section, style, secondStyle,
+							    : layoutTitleSubtitle(kMeasure, section, style, secondStyle,
 										  entry.text, entry.secondaryText, x,
 										  textTop, columnWidth, kIgnoreBoxes);
 				return textTop - top + textHeight;
@@ -3325,7 +3039,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				const QRect box(QPoint(qRound(iconX), top + qRound(iconTop + shift)), iconSize);
 				if (draw) {
 					panels.paint(BackgroundSlot::Logo, QRectF(box));
-					paintLogo(painter, art, box, style, ref.playback);
 					recordLogo(art, ref, box, style);
 				}
 				height = std::max(height, box.bottom() + 1 - top);
@@ -3348,15 +3061,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 		};
 
 		for (int row = 0; row < rows; ++row) {
-			if (cull.active) {
-				int measured = ledger.height(row);
-				if (measured < 0)
-					measured = measureRow(row, y);
-				if (!cull.reaches(y, measured)) {
-					y += measured + section.entryGap;
-					continue;
-				}
-			}
 
 			/* A cell's panel is the height of its row, as in every other grid; see the Multi-Lists below. */
 			bool rowPaneled = false;
@@ -3390,7 +3094,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				rowHeight = std::max(rowHeight, layoutCell(entry, cellX(entry, column), y, band, true));
 			}
 
-			ledger.note(rowHeight);
 			y += rowHeight + section.entryGap;
 		}
 
@@ -3431,33 +3134,14 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 				return logoDrawSize(art.poster, entry.logo, columnWidth).height();
 			}
 			if (subtitleMode) {
-				return layoutTitleSubtitle(nullptr, section, style, subtitleStyle, entry.text,
+				return layoutTitleSubtitle(kMeasure, section, style, subtitleStyle, entry.text,
 							   entry.secondaryText, x, top, columnWidth, kIgnoreBoxes);
 			}
-			return layoutText(nullptr, entry.text, style, x, top, columnWidth);
+			return layoutText(kMeasure, entry.text, style, x, top, columnWidth);
 		};
 
 		for (int row = 0; row < rows; ++row) {
 			int rowHeight = 0;
-
-			if (cull.active) {
-				int measured = ledger.height(row);
-				if (measured < 0) {
-					measured = 0;
-					for (int column = 0; column < columns; ++column) {
-						const int index = indexAt(row, column);
-						if (index < count) {
-							const Entry &entry = section.entries.at(index);
-							measured = std::max(
-								measured, measureCell(entry, cellX(entry, column), y));
-						}
-					}
-				}
-				if (!cull.reaches(y, measured)) {
-					y += measured + section.entryGap;
-					continue;
-				}
-			}
 
 			/*
 			 * A cell's panel is the height of its *row* rather than of its own content, so the
@@ -3510,7 +3194,6 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 						x + qRound(alignOffset(style.align, columnWidth, size.width()));
 					const QRect box(QPoint(logoX, y), size);
 					panels.paint(BackgroundSlot::Logo, QRectF(box));
-					paintLogo(painter, art, box, style, entry.logo.playback);
 					recordLogo(art, entry.logo, box, style);
 					rowHeight = std::max(rowHeight, size.height());
 				} else if (subtitleMode) {
@@ -3519,18 +3202,17 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 					 * in one column pushes the next row down rather than overlapping
 					 * the entry beneath it.
 					 */
-					const int height = layoutTitleSubtitle(painter, section, style, subtitleStyle,
+					const int height = layoutTitleSubtitle(self, section, style, subtitleStyle,
 									       entry.text, entry.secondaryText, x, y,
 									       columnWidth, record, &panels);
 					rowHeight = std::max(rowHeight, height);
 				} else {
-					const int height = layoutText(painter, entry.text, style, x, y, columnWidth);
+					const int height = layoutText(self, entry.text, style, x, y, columnWidth);
 					record(LayoutBox::Kind::Text, QRectF(x, y, columnWidth, height));
 					rowHeight = std::max(rowHeight, height);
 				}
 			}
 
-			ledger.note(rowHeight);
 			y += rowHeight + section.entryGap;
 		}
 
@@ -3553,6 +3235,23 @@ int layoutSection(QPainter *painter, const Section &section, const Document &doc
 	record(LayoutBox::Kind::Section, QRectF(boxX, top, boxWidth, height));
 	record(LayoutBox::Kind::Content, QRectF(contentX, contentTop, contentWidth, y - contentTop));
 
+	if (self) {
+		node.rect = QRectF(boxX, top, boxWidth, height);
+		/*
+		 * The section's own panel, under everything it holds: a node paints itself before what is
+		 * under it, so the panel needs no second pass to learn how tall the section came out. A
+		 * block's panel belongs to the block's picture instead; see above.
+		 */
+		if (!spansCanvas && document.effectiveBackground(section, BackgroundSlot::Section).isVisible()) {
+			const QRectF box = node.rect;
+			node.paint = [box, &section, &document](QPainter *painter, const Tools &with) {
+				paintBackgroundPanel(painter,
+						     document.effectiveBackground(section, BackgroundSlot::Section),
+						     box, with.logos.stills);
+			};
+		}
+		out->children.push_back(std::move(node));
+	}
 	return height;
 }
 
@@ -3561,31 +3260,22 @@ struct PlacedSection {
 	int index;
 	int top;
 	int height;
-	/* Its list's row heights, as this pass measured them; see RowLedger. */
-	QVector<int> rows;
 };
 
 /*
- * Lays the document's sections out one under the next, measuring each once.
+ * Lays the document's sections out one under the next, each once, into `tree` when there is one.
+ * Every section placed is one child of it, in the order of what is returned.
  *
  * `cancelled`, when given, is asked between sections; when it says so the layout stops where it is
  * and `*abandoned` is set, so a roll that has been edited again does not finish laying out an edit
  * nobody will see.
  */
-QVector<PlacedSection> placeSections(const Document &document, const LogoSource &logos, BridgeArtCache *bridges,
-				     DividerArtCache *dividers, int *totalHeight, LayoutBoxes *boxes = nullptr,
-				     QVector<AnimatedLogoPlacement> *animated = nullptr,
-				     QVector<StickyBlockPlacement> *sticky = nullptr,
-				     const std::function<bool()> *cancelled = nullptr, bool *abandoned = nullptr,
-				     QVector<ActionCuePlacement> *cues = nullptr, bool *truncated = nullptr)
+QVector<PlacedSection> placeSections(const Document &document, const Tools &tools, int *totalHeight,
+				     LayoutNode *tree = nullptr, const std::function<bool()> *cancelled = nullptr,
+				     bool *abandoned = nullptr, bool *truncated = nullptr)
 {
 	QVector<PlacedSection> placed;
 	placed.reserve(document.sections.size());
-
-	BoxCollector collector{boxes, -1};
-	AnimatedCollector animatedCollector{animated, -1};
-	StickyCollector stickyCollector{sticky, -1, -1};
-	CueCollector cueCollector{cues, -1};
 
 	int y = document.leadIn;
 	for (int index = 0; index < document.sections.size(); ++index) {
@@ -3599,16 +3289,8 @@ QVector<PlacedSection> placeSections(const Document &document, const LogoSource 
 		if (!section.visible)
 			continue;
 
-		collector.section = index;
-		animatedCollector.section = index;
-		stickyCollector.section = index;
-		cueCollector.section = index;
-		QVector<int> rows;
-		const int height = layoutSection(nullptr, section, document, logos, bridges, dividers, y,
-						 boxes ? &collector : nullptr, animated ? &animatedCollector : nullptr,
-						 sticky ? &stickyCollector : nullptr, RowLedger{&rows, nullptr},
-						 cues ? &cueCollector : nullptr);
-		placed.append(PlacedSection{&section, index, y, height, std::move(rows)});
+		const int height = layoutSection(tree, section, document, tools, y);
+		placed.append(PlacedSection{&section, index, y, height});
 		y += height;
 
 		if (y > kMaxStripHeight) {
@@ -3625,27 +3307,143 @@ QVector<PlacedSection> placeSections(const Document &document, const LogoSource 
 }
 
 /*
- * Draws a sticky block's picture: its panel, and then its children over it.
+ * Paints a node and what is under it, leaving out whatever cannot reach `clip` -- a null one leaves
+ * out nothing. `reach` is how far past its own rectangle anything in the section may paint.
  *
- * In strip space, with the slot at `slotTop`, so the children are laid out exactly where the roll's
- * layout put them; the caller moves the painter so the slot lands where the picture wants it.
- *
- * The panel goes down first, under everything the block holds -- keeping the roll running past
- * behind the block from reading through its lettering is a job it can only do from underneath. It is
- * painted into the picture rather than drawn as a quad behind it, because the panel is a shape the
- * rasterizer fills for nothing once, and a quad would be a second effect started in the middle of
- * drawing the roll.
+ * A block is stepped over: it is a picture of its own. Painting that picture is this same call
+ * with the block as `root`, the painter already moved to where the tree has put it.
  */
-void paintBlockPicture(QPainter *painter, const Section &block, const Document &document, const LogoSource &logos,
-		       BridgeArtCache *bridges, DividerArtCache *dividers, int slotTop, int slotHeight,
-		       const Frame &frame)
+void paintNode(QPainter *painter, const LayoutNode &node, const Tools &tools, QRectF clip, qreal reach,
+	       bool root = false)
 {
-	const BackgroundPanel &panel = document.effectiveBackground(block, BackgroundSlot::Section);
-	paintBackgroundPanel(painter, panel,
-			     QRectF(frame.x, slotTop, frame.width > 0 ? frame.width : document.width, slotHeight),
-			     logos.stills);
-	layoutChildren(painter, block, document, logos, bridges, dividers, slotTop, nullptr, nullptr, nullptr, nullptr,
-		       frame);
+	if (node.block && !root)
+		return;
+
+	const bool moved = !root && !node.shift.isNull();
+	if (moved) {
+		painter->save();
+		painter->translate(node.shift);
+		clip.translate(-node.shift);
+	}
+
+	if (clip.isNull() || (node.rect.bottom() + reach >= clip.top() && node.rect.top() - reach <= clip.bottom())) {
+		if (node.paint)
+			node.paint(painter, tools);
+		for (const LayoutNode &child : node.children)
+			paintNode(painter, child, tools, clip, reach);
+	}
+
+	if (moved)
+		painter->restore();
+}
+
+int pictureMargin(const Document &document, const Section &section);
+double sectionBleed(const Document &document, const Section &section);
+
+/*
+ * Reads out of the tree everything that is kept as a list: the overlay's boxes, the animated logos,
+ * the sticky blocks and the Action markers, each where the tree finally put it.
+ *
+ * `path` is the section being read, `block` the block it rides in and `origin` that block's slot
+ * top, which is what a marker inside a block is measured from.
+ */
+void flatten(const LayoutNode &node, RollLayout *layout, bool boxes, QPointF offset, const QVector<int> &path,
+	     int block, qreal origin)
+{
+	const Document &document = *layout->document;
+	offset += node.shift;
+	const QRectF rect = node.rect.translated(offset);
+	const int section = path.value(0, -1);
+
+	if (node.box >= 0 && boxes)
+		layout->boxes.append(LayoutBox{static_cast<LayoutBox::Kind>(node.box), section, rect, path});
+
+	if (node.logo) {
+		AnimatedLogoPlacement placement;
+		placement.rect = rect;
+		placement.animation = node.logo->art.animation;
+		placement.playback = node.logo->ref.playback;
+		placement.section = section;
+		placement.block = block;
+
+		const TextStyle &style = node.logo->style;
+		if (style.shadow.enabled && placement.playback.animatedShadow) {
+			/*
+			 * One blur per frame, taken here so the compositor never has to. The frames
+			 * are all the same size, so the offset the first one comes back with is the
+			 * offset for all of them.
+			 */
+			for (const LogoFrame &frame : placement.animation->frames) {
+				QPointF at;
+				const QImage shadow =
+					logoShadowImage(frame.image, rect.size().toSize(), style.shadow, &at);
+				if (shadow.isNull()) {
+					placement.shadowFrames.clear();
+					break;
+				}
+				placement.shadowOffset = at;
+				placement.shadowFrames.append(
+					shadow.convertToFormat(QImage::Format_ARGB32_Premultiplied));
+			}
+		}
+		layout->animatedLogos.append(placement);
+	}
+
+	if (node.section && !node.block && node.section->type == SectionType::Action) {
+		ActionCuePlacement cue;
+		cue.top = qRound(rect.top() - origin);
+		cue.block = block;
+		cue.line = std::clamp(node.section->actionLine, 0.0, 1.0);
+		cue.actions = node.section->actions;
+		cue.section = section;
+		layout->cues.append(std::move(cue));
+	}
+
+	/*
+	 * A block with no height has no slot and is never placed, so what is inside it travels with
+	 * whatever the block itself would have. Its place among the placements is taken before its
+	 * children are read, so that a block inside it can name it as the one it rides with.
+	 */
+	if (node.block && rect.height() > 0.0) {
+		const Section &source = *node.section;
+		StickyBlockPlacement placement;
+		placement.rect = QRectF(0, rect.top(), document.width, rect.height());
+		placement.source = &source;
+		placement.node = &node;
+		placement.shift = offset;
+		placement.section = section;
+		placement.parent = block;
+		placement.frameX = qRound(rect.left());
+		placement.frameWidth = qRound(rect.width());
+		placement.entrance = source.stickyEntrance;
+		placement.fadeIn = source.stickyFadeIn;
+		placement.anchor = source.stickyAnchor;
+		placement.canvasPosition = source.stickyCanvasPosition;
+		placement.offset = source.stickyOffset;
+		placement.hold = source.stickyHold;
+		placement.holdForever = source.stickyHoldForever;
+		placement.release = source.stickyRelease;
+		/*
+		 * The picture is grown at top and bottom by whatever the block and its children can
+		 * paint outside the slot. Unlike a section, whose neighbors' pictures would catch it
+		 * anyway, there is nothing outside this picture to catch it in.
+		 */
+		placement.margin = qCeil(sectionBleed(document, source));
+		block = static_cast<int>(layout->blocks.size());
+		origin = rect.top();
+		layout->blocks.append(placement);
+	}
+
+	for (const LayoutNode &child : node.children) {
+		/* A section under a section is one of its children; anything else belongs to the section itself. */
+		if (child.section && !child.block && node.section) {
+			QVector<int> inner = path;
+			inner.append(static_cast<int>(child.section - node.section->children.data()));
+			flatten(child, layout, boxes, offset, inner, block, origin);
+		} else {
+			flatten(child, layout, boxes, offset, path, block, origin);
+		}
+	}
 }
 
 /*
@@ -4046,7 +3844,7 @@ int RollRenderer::measure(const Document &input) const
 	 * which is the box a still of the same artwork occupies, so the height comes out the same --
 	 * and a duration shown while the user is still typing is not worth decoding an animation for.
 	 */
-	placeSections(document, LogoSource{logos, nullptr}, &bridges, &dividers, &total);
+	placeSections(document, Tools{LogoSource{logos, nullptr}, &bridges, &dividers}, &total);
 	return total - document.leadIn - document.leadOut;
 }
 
@@ -4071,22 +3869,22 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 
 	int total = 0;
 	bool abandoned = false;
-	const LogoSource art{logos, animations};
-	const QVector<PlacedSection> placed = placeSections(document, art, &bridges, &dividers, &total,
-							    boxes ? &layout->boxes : nullptr, &layout->animatedLogos,
-							    &layout->blocks, cancelled ? &cancelled : nullptr,
-							    &abandoned, &layout->cues, &layout->truncated);
+	const Tools tools{LogoSource{logos, animations}, &bridges, &dividers};
+	const auto tree = std::make_shared<LayoutNode>();
+	const QVector<PlacedSection> placed = placeSections(
+		document, tools, &total, tree.get(), cancelled ? &cancelled : nullptr, &abandoned, &layout->truncated);
 	if (abandoned)
 		return nullptr;
 
 	layout->height = std::min(std::max(total, 0), kMaxStripHeight);
 	if (layout->height <= 0 || placed.isEmpty()) {
 		/* Nothing is drawn over a roll that is not drawn. */
-		layout->animatedLogos.clear();
-		layout->blocks.clear();
-		layout->cues.clear();
 		return layout;
 	}
+
+	layout->tree = tree;
+	for (int i = 0; i < placed.size(); ++i)
+		flatten(tree->children.at(i), layout.get(), boxes, QPointF(), {placed.at(i).index}, -1, 0.0);
 
 	/* What a roll played as pages is cut from: every section's extent, and where the breaks are. */
 	for (const PlacedSection &entry : placed) {
@@ -4158,7 +3956,8 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		return hashBytes(bytes);
 	};
 
-	for (const PlacedSection &entry : placed) {
+	for (int placedIndex = 0; placedIndex < placed.size(); ++placedIndex) {
+		const PlacedSection &entry = placed.at(placedIndex);
 		/*
 		 * A block's slot draws nothing into the roll; the block is a layer of its own, below. An
 		 * Action section draws nothing anywhere, and a picture of nothing is still a picture to
@@ -4184,23 +3983,17 @@ RollLayoutPtr RollRenderer::layout(const Document &input, bool boxes, const std:
 		layer.key = reuse(*entry.section, layer);
 		if (!layer.key)
 			layer.key = keyFor(*entry.section, layer);
-		if (!entry.rows.isEmpty())
-			layer.rowHeights = std::make_shared<const QVector<int>>(entry.rows);
+		layer.node = &tree->children.at(placedIndex);
 
 		/*
-		 * A divider that draws itself on carries its own box, found by laying the section out once
-		 * more with nothing painted -- the same call that placed it, so the sweep runs over exactly
-		 * the figure that was drawn. Only a top-level divider: one inside a sticky block is part of
-		 * the block's picture and arrives with the block.
+		 * A divider that draws itself on carries its own box, read off the tree, so the sweep runs
+		 * over exactly the figure that was drawn. Only a top-level divider: one inside a sticky
+		 * block is part of the block's picture and arrives with the block.
 		 */
 		const Divider &figure = entry.section->divider;
 		if (entry.section->type == SectionType::SectionDivider && figure.reveal != DividerReveal::None) {
-			LayoutBoxes found;
-			BoxCollector collector{&found, entry.index};
-			layoutSection(nullptr, *entry.section, document, art, &bridges, &dividers, entry.top,
-				      &collector);
-			for (const LayoutBox &box : found) {
-				if (box.kind != LayoutBox::Kind::Divider)
+			for (const LayoutNode &box : layer.node->children) {
+				if (box.box != static_cast<int>(LayoutBox::Kind::Divider))
 					continue;
 				layer.reveal.mode = figure.reveal;
 				layer.reveal.left = box.rect.left();
@@ -4276,28 +4069,27 @@ QImage RollRenderer::rasterize(const RollLayout &layout, int layerIndex, int chu
 	BridgeArtCache bridges;
 	DividerArtCache dividers;
 	/* Holes for animated logos only if the layout left them; see the constructor. */
-	const LogoSource art{logos, layout.animated ? animations : nullptr};
+	const Tools tools{LogoSource{logos, layout.animated ? animations : nullptr}, &bridges, &dividers};
 
 	/*
 	 * Clipped to the chunk -- grown by a couple of pixels so that the clip itself can never touch a
-	 * pixel the chunk keeps -- which is what tells a long list which of its rows are worth painting
-	 * here; see RowCull.
+	 * pixel the chunk keeps -- which is also what the walk over the tree leaves things out by.
 	 */
 	const qreal chunkTop = layer.pictureTop + layer.chunkTop(chunk);
 	const qreal clipTop = (layer.kind == RollLayer::Kind::Block ? layer.sectionTop : 0) + chunkTop - 2.0;
 	const QRectF chunkClip(-2.0, clipTop, layer.width + 4.0, layer.chunkHeight(chunk) + 4.0);
+	const qreal reach = pictureMargin(document, section);
 
 	if (layer.kind == RollLayer::Kind::Block) {
-		/* A block's origin is its slot's top; its children are laid out in strip space. */
+		/* A block's origin is its slot's top; what it holds is in strip space, moved as the tree moved it. */
 		const StickyBlockPlacement &placement = layout.blocks.at(layer.block);
 		painter.translate(0, -layer.sectionTop);
 		painter.setClipRect(chunkClip);
-		paintBlockPicture(&painter, *placement.source, document, art, &bridges, &dividers, layer.sectionTop,
-				  qRound(placement.rect.height()), Frame{placement.frameX, placement.frameWidth});
+		painter.translate(placement.shift);
+		paintNode(&painter, *placement.node, tools, chunkClip.translated(-placement.shift), reach, true);
 	} else {
 		painter.setClipRect(chunkClip);
-		layoutSection(&painter, section, document, art, &bridges, &dividers, layer.sectionTop, nullptr, nullptr,
-			      nullptr, RowLedger{nullptr, layer.rowHeights.get()});
+		paintNode(&painter, *layer.node, tools, chunkClip, reach);
 	}
 
 	painter.end();
@@ -4427,10 +4219,11 @@ QImage RollRenderer::paintReference(const Document &input) const
 
 	BridgeArtCache bridges;
 	DividerArtCache dividers;
-	const LogoSource art{logos, animations};
+	const Tools tools{LogoSource{logos, animations}, &bridges, &dividers};
 
 	int total = 0;
-	const QVector<PlacedSection> placed = placeSections(document, art, &bridges, &dividers, &total);
+	LayoutNode tree;
+	const QVector<PlacedSection> placed = placeSections(document, tools, &total, &tree);
 	const int height = std::min(std::max(total, 0), kMaxStripHeight);
 	if (height <= 0 || placed.isEmpty())
 		return QImage();
@@ -4440,8 +4233,7 @@ QImage RollRenderer::paintReference(const Document &input) const
 
 	QPainter painter(&image);
 	painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
-	for (const PlacedSection &entry : placed)
-		layoutSection(&painter, *entry.section, document, art, &bridges, &dividers, entry.top);
+	paintNode(&painter, tree, tools, QRectF(), 0.0);
 	painter.end();
 
 	return image;

@@ -576,8 +576,7 @@ CT_SUITE(layers_long_lists, "A list many chunks tall paints only the rows each c
 				tall = &layer;
 		}
 		check(tall && tall->chunkCount() >= 2, "the list is more than one chunk tall");
-		check(type == SectionType::LogoList || (tall && tall->rowHeights && !tall->rowHeights->isEmpty()),
-		      "and its row heights were recorded by the layout");
+		check(tall && tall->node, "and it is painted from its node in the layout's tree");
 
 		const Difference difference =
 			compare(flatten(renderer.render(document)), renderer.paintReference(document));
