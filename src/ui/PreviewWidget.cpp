@@ -750,7 +750,8 @@ void PreviewWidget::paintLayoutBoxes(QPainter &painter, const QRect &canvasColum
 			if (mapped.bottom() < 0 || mapped.top() > height())
 				continue;
 
-			const bool dim = !highlightedSection.isEmpty() && box.path.mid(0, highlightedSection.size()) != highlightedSection;
+			const bool dim = !highlightedSection.isEmpty() &&
+					 box.path.mid(0, highlightedSection.size()) != highlightedSection;
 
 			QColor color = layoutBoxColor(kind);
 			color.setAlpha(dim ? 60 : 230);
