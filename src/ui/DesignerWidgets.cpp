@@ -18,15 +18,20 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "ui/DesignerWidgets.hpp"
 
+#include "render/Icons.hpp"
+
 #include <obs-module.h>
 
 #include <QApplication>
 #include <QButtonGroup>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QEnterEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -37,6 +42,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
@@ -90,6 +96,56 @@ QSettings &uiSettings()
 
 } // namespace
 
+QString pickIcon(QWidget *parent)
+{
+	QDialog dialog(parent);
+	dialog.setWindowTitle(moduleText("Designer.IconPicker"));
+	dialog.resize(560, 460);
+	auto *layout = new QVBoxLayout(&dialog);
+
+	auto *filter = new QLineEdit(&dialog);
+	filter->setPlaceholderText(moduleText("Designer.IconPicker.Search"));
+	filter->setClearButtonEnabled(true);
+	layout->addWidget(filter);
+
+	auto *list = new QListWidget(&dialog);
+	list->setViewMode(QListView::IconMode);
+	list->setResizeMode(QListView::Adjust);
+	list->setMovement(QListView::Static);
+	list->setIconSize(QSize(32, 32));
+	list->setGridSize(QSize(96, 68));
+	const QColor ink = dialog.palette().color(QPalette::Text);
+	for (const QString &name : iconNames()) {
+		/* The pack is white silhouettes; here they are shown in the window's own text color. */
+		QImage image = iconImage(name, 64);
+		QPainter painter(&image);
+		painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+		painter.fillRect(image.rect(), ink);
+		painter.end();
+		list->addItem(new QListWidgetItem(QIcon(QPixmap::fromImage(image)), name));
+	}
+	layout->addWidget(list, 1);
+
+	auto *hint = new QLabel(moduleText("Designer.IconPicker.Hint"), &dialog);
+	hint->setWordWrap(true);
+	layout->addWidget(hint);
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	layout->addWidget(buttons);
+
+	QObject::connect(filter, &QLineEdit::textChanged, list, [list](const QString &text) {
+		for (int row = 0; row < list->count(); ++row)
+			list->item(row)->setHidden(
+				!list->item(row)->text().contains(text.trimmed(), Qt::CaseInsensitive));
+	});
+	QObject::connect(list, &QListWidget::itemActivated, &dialog, &QDialog::accept);
+	QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+	if (dialog.exec() != QDialog::Accepted || !list->currentItem())
+		return QString();
+	return kIconScheme + list->currentItem()->text();
+}
+
 /* --- what a section looks like ------------------------------------------------------------- */
 
 SectionFamily sectionFamily(SectionType type)
@@ -122,7 +178,11 @@ SectionFamily sectionFamily(SectionType type)
 		return SectionFamily::Divider;
 	case SectionType::Spacer:
 		return SectionFamily::Spacer;
+	case SectionType::Table:
+		return SectionFamily::Columns;
 	case SectionType::StickyBlock:
+	case SectionType::Group:
+	case SectionType::Row:
 		return SectionFamily::Sticky;
 	case SectionType::Action:
 		return SectionFamily::Action;

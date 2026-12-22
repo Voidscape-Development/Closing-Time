@@ -100,6 +100,9 @@ CT_SUITE(section_types, "The type table, its ids and its predicates")
 		{SectionType::StickyBlock, "sticky_block"},
 		{SectionType::Action, "action"},
 		{SectionType::PageBreak, "page_break"},
+		{SectionType::Group, "group"},
+		{SectionType::Row, "row"},
+		{SectionType::Table, "table"},
 	};
 
 	checkEq(types.size(), contractual.size(), "every type is listed here, so a new one has to be added");

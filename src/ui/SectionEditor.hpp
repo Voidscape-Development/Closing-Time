@@ -160,6 +160,11 @@ private:
 	ColorButton *colorButton = nullptr;
 	QComboBox *alignment = nullptr;
 	QDoubleSpinBox *lineSpacing = nullptr;
+	/* Letter spacing, case and shrink-to-fit, on one row. */
+	QWidget *letteringRow = nullptr;
+	QDoubleSpinBox *letterSpacing = nullptr;
+	QComboBox *textCase = nullptr;
+	QCheckBox *shrinkToFit = nullptr;
 
 	QComboBox *fillBox = nullptr;
 	GradientEditor *gradientEditor = nullptr;
@@ -342,8 +347,14 @@ private:
 	void removeSelectedEntries();
 	void moveSelectedEntry(int delta);
 	void importCsv();
+	/* Reads the list again from where it was last imported, through the same mapping. */
+	void resyncImport();
 	void browseForSectionLogo();
 	void browseForEntryLogo();
+	/* Puts a picture -- a file's path or a built-in icon -- on the selected entry. */
+	void setEntryLogo(const QString &path);
+	/* A table's columns as the three fields beside the entry table spell them. */
+	QVector<TableColumn> typedTableColumns() const;
 	void browseForBridgeSvg();
 
 	void emitChanged();
@@ -475,6 +486,19 @@ private:
 	QSpinBox *columnGap = nullptr;
 	QComboBox *fillOrder = nullptr;
 	QSpinBox *entryGap = nullptr;
+	QComboBox *cellAlign = nullptr;
+	QCheckBox *tableHeader = nullptr;
+	QLineEdit *tableHeaders = nullptr;
+	QLineEdit *tableWidths = nullptr;
+	QLineEdit *tableAligns = nullptr;
+	QComboBox *entrySort = nullptr;
+	QComboBox *entrySortKey = nullptr;
+	QCheckBox *dedupeEntries = nullptr;
+	QCheckBox *balanceColumns = nullptr;
+	QComboBox *condition = nullptr;
+	QLineEdit *conditionVariable = nullptr;
+	QToolButton *resyncButton = nullptr;
+	QToolButton *entryIconButton = nullptr;
 	QSpinBox *indentStep = nullptr;
 	QSpinBox *subtitleGap = nullptr;
 	QComboBox *subtitleOrder = nullptr;

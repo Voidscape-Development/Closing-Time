@@ -69,6 +69,9 @@ enum class SectionFamily {
 
 SectionFamily sectionFamily(SectionType type);
 
+/* Asks for one of the built-in icons. Returns it as a logo path -- `icon:name` -- or nothing. */
+QString pickIcon(QWidget *parent);
+
 /* The family's tile colour and the colour its mark is drawn in. Both read on a light or dark theme. */
 QColor familyTileColor(SectionFamily family);
 QColor familyMarkColor(SectionFamily family);

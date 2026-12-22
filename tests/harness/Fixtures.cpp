@@ -630,6 +630,53 @@ const QVector<Scene> &scenes()
 		add(QStringLiteral("every-section-type"),
 		    QStringLiteral("One section of every type at its defaults, in menu order"), everySectionType());
 
+		/* --- containers, tables and markup ------------------------------------------ */
+
+		{
+			Section heading = Section::makeDefault(SectionType::Header);
+			heading.text = QStringLiteral("Find us {icon:twitch} {icon:youtube} {icon:discord}");
+
+			Section left = Section::makeDefault(SectionType::TextList);
+			left.entries.clear();
+			for (const char *name :
+			     {"**Directed by**", "Jane Doe", "", "*with thanks to*", "Everyone in {scene}"}) {
+				Entry entry;
+				entry.text = QString::fromUtf8(name);
+				left.entries.append(entry);
+			}
+
+			Section icons = Section::makeDefault(SectionType::IconList);
+			icons.entries.clear();
+			for (const char *name : {"twitch", "youtube", "bluesky", "heart"}) {
+				Entry entry;
+				entry.logo.path = kIconScheme + QString::fromUtf8(name);
+				entry.text = QStringLiteral("/closingtime");
+				icons.entries.append(entry);
+			}
+			icons.style.color = QColor(255, 196, 64);
+
+			Section row = Section::makeDefault(SectionType::Row);
+			row.children = {left, icons};
+			row.columnGap = 60;
+			row.cellAlign = StickyAnchor::Center;
+
+			Section spaced = Section::makeDefault(SectionType::Title);
+			spaced.text = QStringLiteral("letter spaced small caps");
+			spaced.style.letterSpacing = 10.0;
+			spaced.style.textCase = TextCase::SmallCaps;
+
+			Section group = Section::makeDefault(SectionType::Group);
+			group.children = {heading, row};
+			group.sectionWidth = 0.9;
+
+			Document document = documentWith({spaced, group, Section::makeDefault(SectionType::Table)});
+			document.ambientVariables = {{QStringLiteral("scene"), QStringLiteral("the Booth")}};
+			add(QStringLiteral("containers-tables-markup"),
+			    QStringLiteral(
+				    "A group holding a side-by-side row, a table, icons, variables and typography"),
+			    document);
+		}
+
 		return list;
 	}();
 

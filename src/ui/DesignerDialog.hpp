@@ -215,6 +215,8 @@ private:
 	void openStyleLibrary();
 	/* The font window: what this roll carries, and what stands in for what it cannot. */
 	void openFonts();
+	void openVariables();
+	void openEndingActions();
 
 	/*
 	 * Writes the pending edits to a linked preset out to the library file.
@@ -291,6 +293,10 @@ private:
 		bool bundleFonts = true;
 		QVector<BundledFont> bundledFonts;
 		QVector<FontSubstitution> fontSubstitutions;
+		/* The roll-wide settings the Roll menu edits: its variables, markup and further ending actions. */
+		bool markup = true;
+		QVector<Variable> variables;
+		QVector<EndingActionConfig> endingActions;
 		int currentIndex = -1;
 	};
 
@@ -368,11 +374,18 @@ private:
 	 * belongs to rather than on the top-level list it merely appears in.
 	 */
 	struct SectionPath {
-		/* Index of the sticky block holding it, or -1 when the section is top-level. */
-		int parent = -1;
-		int index = -1;
+		/* The index at each level, from the roll's own list down. Empty names nothing. */
+		QVector<int> steps;
 
-		bool isValid() const { return index >= 0; }
+		bool isValid() const { return !steps.isEmpty(); }
+		int depth() const { return static_cast<int>(steps.size()) - 1; }
+		int index() const { return steps.isEmpty() ? -1 : steps.last(); }
+		/* The container holding it; not valid for a section in the roll's own list. */
+		SectionPath owner() const { return SectionPath{steps.mid(0, steps.size() - 1)}; }
+		/* A place in the same container, and one inside this section. */
+		SectionPath sibling(int at) const { return SectionPath{steps.mid(0, steps.size() - 1) << at}; }
+		SectionPath child(int at) const { return SectionPath{QVector<int>(steps) << at}; }
+		bool operator==(const SectionPath &other) const = default;
 	};
 
 	/* Writes what a row shows -- its name, kind, detail line, fold and visibility -- onto its item. */
@@ -423,6 +436,17 @@ private:
 
 	QVector<DocumentSnapshot> undoStack;
 	QVector<DocumentSnapshot> redoStack;
+
+	/*
+	 * What a roll's window knew how to undo when it was last closed, kept for as long as OBS runs and
+	 * handed to the next window opened on the same roll -- if the roll is still what that window
+	 * left behind. Keyed by the source's UUID, which a rename does not change.
+	 */
+	struct UndoHistory {
+		QVector<Section> sections;
+		QVector<DocumentSnapshot> undo, redo;
+	};
+	static inline QHash<QString, UndoHistory> undoHistories;
 	bool editBurstOpen = false;
 
 	/*

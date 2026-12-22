@@ -42,6 +42,9 @@ columns — which between them cover every shape in the table below:
 | Section Divider | An ornamental rule between sections, built from lanes of lines and shapes by dragging, symmetric by default |
 | Spacer | A blank run, for pacing |
 | Sticky Ending Block | Sections that hold still on the frame while the rest of the roll scrolls past behind them — a closing card that stays up, and can be the end of the roll |
+| Group | A folder of sections: laid out together inside one box, kept on one page, shown or hidden as one |
+| Side by Side | Sections next to each other, a cell each — two lists abreast, a logo beside a paragraph |
+| Table | Rows in aligned columns under a header row — standings, a schedule, a cast list with roles |
 | Action | A marker that runs actions when the roll reaches it — show a background source, switch a filter on, trigger a hotkey — and takes no room at all |
 
 Any section can carry a **background** — a color, a gradient or an image, with rounded corners and
@@ -285,6 +288,34 @@ lead-out padding, start behavior, looping, and the ending action.
   `RollFinished` event — so a Stream Deck or a show-control system can run the roll and know when it
   is over.
 
+- Fit to a length can follow a **media source** instead of a number: pick the music or the video the
+  credits run over and the roll ends when it does.
+
+### Text that fills itself in
+
+A roll's text is read for a little markup (switch it off per roll under **Roll → Variables and
+markup**; a roll made before this existed starts with it off):
+
+- `{name}` is replaced by a **variable**. OBS supplies `{year}`, `{month}`, `{day}`, `{weekday}`,
+  `{date}`, `{time}`, `{scene}`, `{profile}`, `{collection}` and `{source}`; add your own in the same
+  window, or set them while OBS runs with the `SetVariable` request (`sourceName`, `name`, `value`)
+  of the `closing-time` obs-websocket vendor — `GetVariables` reads them back. A change is drawn
+  without restarting the roll.
+- `*italic*`, `**bold**`, and `{icon:name}` for one of the **built-in icons** set in the line. A
+  backslash keeps a brace or an asterisk as typed.
+- A section can be shown **only when it has content**, or only when a variable is set or empty — so a
+  "Supporters" heading in a group with an empty list is simply not in tonight's roll.
+
+The **icon pack** — some forty platform marks (Twitch, YouTube, Discord, Bluesky, Ko-fi, Patreon…)
+and forty general symbols — is also offered wherever a roll takes a picture: the **Icon…** button
+beside a logo field or an Icon List's entries. An icon is drawn in the color, gradient, outline and
+shadow of the text beside it.
+
+Lists can **sort** themselves (by text, surname or second text), **leave out repeated rows**,
+**balance** their columns, and **re-sync** from where they were imported — a CSV file, an address,
+or a Google Sheet anyone with the link can view. A text style has **letter spacing**, a **case**
+(uppercase, small caps…) and **shrink to fit**, which sets a long name smaller instead of wrapping it.
+
 The designer shows how long the roll runs, counting a closing card's hold, and clicking a
 section in its preview selects it. Its preview can also **play the roll** at its real speed —
 sticky cards pinning and holding, logos animating — with a scrubber that marks every Action, and
@@ -331,6 +362,9 @@ says so — Closing Time can:
   fade to black;
 - with an optional delay before it fires.
 
+A roll that needs to do more than one thing at its end lists the rest under **Roll → More ending
+actions** in the designer, each with a delay of its own.
+
 Regardless of the action chosen, the source emits a `credits_finished` signal, and a global
 `closing_time_finished` signal fires too, so scripts and other plugins can react. Looping
 and ending actions are mutually exclusive — a looping roll never ends.
@@ -353,3 +387,7 @@ workflows unchanged.
 ## License
 
 GPL-2.0-or-later. See [LICENSE](LICENSE).
+
+The built-in icons are from [Simple Icons](https://simpleicons.org) (CC0 1.0) and
+[Bootstrap Icons](https://icons.getbootstrap.com) (MIT); see [src/icons/README.md](src/icons/README.md).
+Brand marks are trademarks of their owners.

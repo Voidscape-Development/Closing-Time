@@ -263,6 +263,8 @@ struct CreditsSourceData {
 	/* Set once the roll has finished and said so; reset when it is armed again. */
 	bool finished = false;
 	bool actionPending = false;
+	/* Seconds since the roll finished, while any of its further ending actions is still to run; else -1. */
+	double sinceFinish = -1.0;
 	double actionRemaining = 0.0;
 	/*
 	 * Action sections. `cueClock` is the roll time the actions have been run up to -- negative before
@@ -888,6 +890,7 @@ void resetRollLocked(CreditsSourceData *data)
 	data->finished = false;
 	data->actionPending = false;
 	data->actionRemaining = 0.0;
+	data->sinceFinish = -1.0;
 
 	/*
 	 * A roll going back to its start puts back what its Action sections changed: a restart is a
@@ -1045,6 +1048,8 @@ void advance(CreditsSourceData *data, double seconds)
 
 	bool finishedNow = false;
 	bool fireAction = false;
+	/* The further ending actions whose delay ran out in this step: those in (after, upTo]. */
+	double after = 0.0, upTo = -1.0;
 	{
 		std::lock_guard<std::mutex> lock(data->stateMutex);
 
@@ -1062,6 +1067,9 @@ void advance(CreditsSourceData *data, double seconds)
 		if (data->phase == Phase::Running && !data->finished && data->live && data->rollTime >= finishTime) {
 			data->finished = true;
 			finishedNow = true;
+			data->sinceFinish = 0.0;
+			after = -1.0;
+			upTo = 0.0;
 
 			if (document.endingAction.type != EndingActionType::None) {
 				if (document.endingAction.delay <= 0.0) {
@@ -1079,6 +1087,11 @@ void advance(CreditsSourceData *data, double seconds)
 				fireAction = true;
 			}
 		}
+
+		if (!finishedNow && data->sinceFinish >= 0.0) {
+			after = data->sinceFinish;
+			upTo = data->sinceFinish += seconds;
+		}
 	}
 
 	runCues(data);
@@ -1091,6 +1104,18 @@ void advance(CreditsSourceData *data, double seconds)
 
 	if (fireAction)
 		document.endingAction.execute(data->source);
+
+	bool waiting = false;
+	for (const EndingActionConfig &action : document.endingActions) {
+		const double delay = std::max(0.0, action.delay);
+		if (delay > after && delay <= upTo)
+			action.execute(data->source);
+		waiting = waiting || delay > upTo;
+	}
+	if (upTo >= 0.0 && !waiting) {
+		std::lock_guard<std::mutex> lock(data->stateMutex);
+		data->sinceFinish = -1.0;
+	}
 }
 
 /* ------------------------------------------------------------------------- callbacks */
@@ -1126,18 +1151,56 @@ void writeDocumentBack(CreditsSourceData *data)
 	obs_source_update(data->source, settings);
 }
 
+/* Everything a new timeline is built from without laying the roll out again; see applyPlayback. */
+auto playbackOf(const Document &document)
+{
+	TimelineInputs inputs;
+	applyPlayback(&inputs, document);
+	return std::make_tuple(inputs.scrollSpeed, inputs.loop, inputs.mode, inputs.fitSeconds, inputs.pageHold,
+			       inputs.pageTransition, inputs.pageTransitionTime, inputs.pageAnchor, inputs.pageMargin);
+}
+
+/*
+ * What the roll takes from outside itself, asked about once a second: the variables OBS supplies, and
+ * the length of the media source the roll is fitted to. A change to a variable lays the roll out again
+ * only when it changes what is drawn; a change to the length is a new timeline over the same pictures.
+ */
+void refreshAmbient(CreditsSourceData *data)
+{
+	Document &document = data->document;
+	const Document before = document.contentOnly();
+	if (document.refreshAmbientVariables(QString::fromUtf8(obs_source_get_name(data->source)))) {
+		Document content = document.contentOnly();
+		const bool redraw = !(content.resolved() == before.resolved());
+		data->renderedFrom = std::move(content);
+		if (redraw)
+			queueRebuild(data);
+	}
+
+	const auto previous = playbackOf(document);
+	OBSSourceAutoRelease media = document.fitMediaSource.isEmpty()
+					     ? nullptr
+					     : obs_get_source_by_name(document.fitMediaSource.toUtf8().constData());
+	document.fitMediaSeconds = media ? std::max<int64_t>(0, obs_source_media_get_duration(media)) / 1000.0 : 0.0;
+	if (data->live && playbackOf(document) != previous) {
+		RollTimeline next = timelineFor(*data->live, document);
+		{
+			std::lock_guard<std::mutex> lock(data->stateMutex);
+			data->rollTime = data->timeline.rebase(data->rollTime, next);
+			if (data->cueClock >= 0.0)
+				data->cueClock = data->timeline.rebase(data->cueClock, next);
+			data->duration = next.finishTime();
+		}
+		data->timeline = std::move(next);
+		if (data->staged)
+			data->staged->timeline = timelineFor(*data->staged->layout, document);
+	}
+}
+
 void update(void *raw, obs_data_t *settings)
 {
 	auto *data = static_cast<CreditsSourceData *>(raw);
 
-	/* Everything a new timeline is built from without laying the roll out again; see applyPlayback. */
-	const auto playbackOf = [](const Document &document) {
-		TimelineInputs inputs;
-		applyPlayback(&inputs, document);
-		return std::make_tuple(inputs.scrollSpeed, inputs.loop, inputs.mode, inputs.fitSeconds, inputs.pageHold,
-				       inputs.pageTransition, inputs.pageTransitionTime, inputs.pageAnchor,
-				       inputs.pageMargin);
-	};
 	const auto previousPlayback = playbackOf(data->document);
 
 	/*
@@ -1157,6 +1220,14 @@ void update(void *raw, obs_data_t *settings)
 	 */
 	Document content = data->document.contentOnly();
 	const bool contentChanged = !(content == data->renderedFrom);
+
+	/*
+	 * A variable set from outside -- a name over obs-websocket, mid-roll -- changes what is drawn
+	 * and nothing else: the roll is laid out again under the frame and carries on from where it is.
+	 */
+	Document sameVariables = data->renderedFrom;
+	sameVariables.variables = content.variables;
+	const bool restart = contentChanged && !(content == sameVariables);
 	if (contentChanged) {
 		data->renderedFrom = std::move(content);
 		queueRebuild(data);
@@ -1188,7 +1259,7 @@ void update(void *raw, obs_data_t *settings)
 	 */
 	std::lock_guard<std::mutex> lock(data->stateMutex);
 	data->startDelay = data->document.startDelay;
-	if (data->phase != Phase::Idle && contentChanged)
+	if (data->phase != Phase::Idle && restart)
 		armRollLocked(data, data->startDelay);
 }
 
@@ -1391,6 +1462,7 @@ void videoTick(void *raw, float seconds)
 	data->libraryPollElapsed += seconds;
 	if (data->libraryPollElapsed >= kLibraryPollSeconds) {
 		data->libraryPollElapsed = 0.0;
+		refreshAmbient(data);
 
 		/*
 		 * One poll in the queue at a time for the whole machine. Every roll asks once a second,
@@ -1821,6 +1893,7 @@ bool onPlaybackChanged(obs_properties_t *props, obs_property_t *, obs_data_t *se
 	};
 	setVisible("scroll_speed", !pages && !fit);
 	setVisible("fit_seconds", fit);
+	setVisible("fit_media_source", fit);
 	setVisible("pages_group", pages);
 	/* A fitted roll's pages hold for whatever the fit works out. */
 	setVisible("page_hold", pages && !fit);
@@ -1989,6 +2062,20 @@ obs_properties_t *getProperties(void *raw)
 		obs_properties_add_float(props, "fit_seconds", obs_module_text("FitSeconds"), 1.0, 86400.0, 0.5);
 	obs_property_float_set_suffix(fitSeconds, " s");
 	obs_property_set_long_description(fitSeconds, obs_module_text("FitSeconds.Tip"));
+
+	/* Or the length of a media source, asked of it as it plays, in place of a number typed here. */
+	obs_property_t *fitMedia = obs_properties_add_list(props, "fit_media_source", obs_module_text("FitMediaSource"),
+							   OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(fitMedia, obs_module_text("FitMediaSource.Tip"));
+	obs_property_list_add_string(fitMedia, obs_module_text("FitMediaSource.None"), "");
+	obs_enum_sources(
+		[](void *list, obs_source_t *source) {
+			if (obs_source_get_output_flags(source) & OBS_SOURCE_CONTROLLABLE_MEDIA)
+				obs_property_list_add_string(static_cast<obs_property_t *>(list),
+							     obs_source_get_name(source), obs_source_get_name(source));
+			return true;
+		},
+		fitMedia);
 
 	/* The pages' own settings, shown only for a roll played as pages. */
 	obs_properties_t *pages = obs_properties_create();

@@ -339,10 +339,7 @@ CT_SUITE(sticky_children, "What a block may hold")
 	checkEq(measure(documentWith(block)), expected, "a block is as tall as the sections it holds");
 	checkEq(boxesOutsideContent(documentWith(block)), 0, "and nothing in it is placed outside its own box");
 
-	/*
-	 * A block inside a block is dropped by the loader rather than loaded, because everything
-	 * downstream of here is written for one level of pinning.
-	 */
+	/* A block inside a block is a block like any other, and comes back as it was saved. */
 	Section nested = unpadded(SectionType::StickyBlock);
 	nested.children.clear();
 	nested.children.push_back(unpadded(SectionType::StickyBlock));
@@ -354,9 +351,9 @@ CT_SUITE(sticky_children, "What a block may hold")
 	Section loaded;
 	loaded.load(data);
 
-	checkEq(static_cast<int>(loaded.children.size()), 1, "a nested block is dropped on the way in");
-	if (!loaded.children.empty())
-		check(loaded.children.front().type == SectionType::Title, "and everything else survives");
+	check(loaded == nested, "a nested block survives a save");
+	checkEq(static_cast<int>(renderStrip(documentWith(nested)).stickyBlocks.size()), 2,
+		"and is placed as a block of its own, inside the one that holds it");
 }
 
 CT_SUITE(sticky_animated_logo, "Animated artwork inside a block plays with the block")

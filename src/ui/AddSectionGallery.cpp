@@ -69,11 +69,11 @@ const QVector<GalleryCategory> &galleryCategories()
 		{"Designer.Gallery.Lists",
 		 {SectionType::TextList, SectionType::Bridged, SectionType::MultiTextList,
 		  SectionType::TitleSubtitleList, SectionType::LogoList, SectionType::MultiLogoList,
-		  SectionType::StackedList, SectionType::MultiCardList, SectionType::IconList}},
+		  SectionType::StackedList, SectionType::MultiCardList, SectionType::IconList, SectionType::Table}},
+		{"Designer.Gallery.Containers", {SectionType::Group, SectionType::Row, SectionType::StickyBlock}},
 		{"Designer.Gallery.TextAndCodes", {SectionType::Paragraph, SectionType::QrCode}},
 		{"Designer.Gallery.Other",
-		 {SectionType::SectionDivider, SectionType::Spacer, SectionType::StickyBlock, SectionType::Action,
-		  SectionType::PageBreak}},
+		 {SectionType::SectionDivider, SectionType::Spacer, SectionType::Action, SectionType::PageBreak}},
 	};
 	return categories;
 }

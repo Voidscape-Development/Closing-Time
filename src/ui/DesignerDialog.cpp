@@ -27,6 +27,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDropEvent>
 #include <QFontDatabase>
 #include <QKeyEvent>
@@ -54,6 +55,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTableWidget>
+#include <QHeaderView>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -67,6 +70,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "render/FontResolution.hpp"
 #include "render/RenderThread.hpp"
 #include "render/RollTimeline.hpp"
+#include "ui/ActionListEditor.hpp"
 #include "ui/AddSectionGallery.hpp"
 #include "ui/DesignerWidgets.hpp"
 #include "ui/FontDialog.hpp"
@@ -207,7 +211,7 @@ public:
 
 		/* A child's guide line, down from its block's badge and across to its own. */
 		if (depth > 0) {
-			const int x = row.left() + 4 + kRowFoldWidth + 11;
+			const int x = row.left() + 4 + (depth - 1) * kRowIndent + kRowFoldWidth + 11;
 			QColor guide = palette.color(QPalette::Mid);
 			painter->setPen(QPen(guide, 1));
 			const bool last = index.data(kLastChildRole).toBool();
@@ -859,6 +863,12 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	libraryAction->setToolTip(moduleText("Designer.StyleLibrary.Tip"));
 	QAction *fontsAction = rollMenu->addAction(moduleText("Designer.Fonts"));
 	fontsAction->setToolTip(moduleText("Designer.Fonts.Tip"));
+	QAction *variablesAction = rollMenu->addAction(moduleText("Designer.Variables"));
+	variablesAction->setToolTip(moduleText("Designer.Variables.Tip"));
+	QAction *endingsAction = rollMenu->addAction(moduleText("Designer.EndingActions"));
+	endingsAction->setToolTip(moduleText("Designer.EndingActions.Tip"));
+	connect(variablesAction, &QAction::triggered, this, &DesignerDialog::openVariables);
+	connect(endingsAction, &QAction::triggered, this, &DesignerDialog::openEndingActions);
 	rollMenu->addSeparator();
 	QMenu *templateMenu = rollMenu->addMenu(moduleText("Designer.Template"));
 	for (int index = 0; index < rollTemplates().size(); ++index) {
@@ -1058,7 +1068,7 @@ DesignerDialog::DesignerDialog(obs_source_t *source, QWidget *parent) : QDialog(
 	previewBodyLayout->addWidget(preview, 1);
 	/* A click on a section in the pane selects it in the list, so a long roll is edited from where it is seen. */
 	connect(preview, &PreviewWidget::sectionClicked, this, [this](int section) {
-		const int row = rowOf(SectionPath{-1, section});
+		const int row = rowOf(SectionPath{{section}});
 		if (row >= 0)
 			sectionList->setCurrentRow(row);
 	});
@@ -1368,6 +1378,13 @@ void DesignerDialog::openStyleLibrary()
 
 DesignerDialog::~DesignerDialog()
 {
+	if (OBSSourceAutoRelease source = obs_weak_source_get_source(weakSource)) {
+		/* Only a window closed with nothing unapplied leaves the roll where its history ends. */
+		const bool settled = withoutViewState(document.sections) == withoutViewState(savedState.sections);
+		undoHistories.insert(QString::fromUtf8(obs_source_get_uuid(source)),
+				     settled ? UndoHistory{savedState.sections, undoStack, redoStack} : UndoHistory{});
+	}
+
 	/*
 	 * An edit to a shared style is not this window's to discard: Cancel drops the roll's own
 	 * changes, but "change it everywhere" was answered about the library, and the library is not
@@ -1391,6 +1408,107 @@ bool DesignerDialog::sourceIsGone() const
 	return obs_weak_source_expired(weakSource);
 }
 
+/*
+ * The roll's own variables, and whether its text is read for them at all. A name typed here stands
+ * in for {name} wherever the roll's text says it; the ones OBS supplies are listed, not edited.
+ */
+void DesignerDialog::openVariables()
+{
+	commitCurrentSection();
+
+	QDialog dialog(this);
+	dialog.setWindowTitle(moduleText("Designer.Variables.Title"));
+	dialog.resize(520, 440);
+	auto *layout = new QVBoxLayout(&dialog);
+
+	QStringList supplied;
+	for (const Variable &variable : std::as_const(document.ambientVariables))
+		supplied.append(QStringLiteral("{%1}").arg(variable.name));
+	auto *hint =
+		new QLabel(moduleText("Designer.Variables.Hint").arg(supplied.join(QStringLiteral("  "))), &dialog);
+	hint->setWordWrap(true);
+	layout->addWidget(hint);
+
+	auto *table = new QTableWidget(static_cast<int>(document.variables.size()), 2, &dialog);
+	table->setHorizontalHeaderLabels(
+		{moduleText("Designer.Variables.Name"), moduleText("Designer.Variables.Value")});
+	table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+	table->verticalHeader()->setVisible(false);
+	for (int row = 0; row < document.variables.size(); ++row) {
+		table->setItem(row, 0, new QTableWidgetItem(document.variables.at(row).name));
+		table->setItem(row, 1, new QTableWidgetItem(document.variables.at(row).value));
+	}
+	layout->addWidget(table, 1);
+
+	auto *buttonRow = new QHBoxLayout();
+	QToolButton *add = makeGlyphButton(&dialog, QStringLiteral("+"), moduleText("Designer.Variables.Add"));
+	QToolButton *remove = makeGlyphButton(&dialog, QStringLiteral("−"), moduleText("Designer.Variables.Remove"));
+	buttonRow->addWidget(add);
+	buttonRow->addWidget(remove);
+	buttonRow->addStretch();
+	layout->addLayout(buttonRow);
+	connect(add, &QToolButton::clicked, table, [table] {
+		table->insertRow(table->rowCount());
+		table->setItem(table->rowCount() - 1, 0, new QTableWidgetItem());
+		table->setCurrentCell(table->rowCount() - 1, 0);
+		table->edit(table->currentIndex());
+	});
+	connect(remove, &QToolButton::clicked, table, [table] { table->removeRow(table->currentRow()); });
+
+	auto *markup = new QCheckBox(moduleText("Designer.Variables.Markup"), &dialog);
+	markup->setToolTip(moduleText("Designer.Variables.Markup.Tip"));
+	markup->setChecked(document.markup);
+	layout->addWidget(markup);
+
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	layout->addWidget(buttons);
+	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	if (dialog.exec() != QDialog::Accepted)
+		return;
+
+	Document edited;
+	for (int row = 0; row < table->rowCount(); ++row) {
+		const QTableWidgetItem *name = table->item(row, 0), *value = table->item(row, 1);
+		if (name)
+			edited.setVariable(name->text(), value ? value->text() : QString());
+	}
+	if (edited.variables == document.variables && markup->isChecked() == document.markup)
+		return;
+
+	beginUndoStep();
+	document.variables = edited.variables;
+	document.markup = markup->isChecked();
+	refreshPreview();
+}
+
+/* What else happens when the roll ends, after the ending action the source's own properties hold. */
+void DesignerDialog::openEndingActions()
+{
+	commitCurrentSection();
+
+	QDialog dialog(this);
+	dialog.setWindowTitle(moduleText("Designer.EndingActions.Title"));
+	dialog.resize(560, 520);
+	auto *layout = new QVBoxLayout(&dialog);
+	auto *hint = new QLabel(moduleText("Designer.EndingActions.Hint"), &dialog);
+	hint->setWordWrap(true);
+	layout->addWidget(hint);
+	auto *list = new ActionListEditor(&dialog);
+	list->setActions(document.endingActions);
+	layout->addWidget(list, 1);
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	layout->addWidget(buttons);
+	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+	if (dialog.exec() != QDialog::Accepted || list->actions() == document.endingActions)
+		return;
+	beginUndoStep();
+	document.endingActions = list->actions();
+	refreshDirty();
+}
+
 void DesignerDialog::loadFromSource()
 {
 	OBSSourceAutoRelease source = obs_weak_source_get_source(weakSource);
@@ -1399,6 +1517,15 @@ void DesignerDialog::loadFromSource()
 
 	OBSDataAutoRelease settings = obs_source_get_settings(source);
 	document.load(settings);
+	document.refreshAmbientVariables(QString::fromUtf8(obs_source_get_name(source)));
+
+	/* The undo history the last window on this roll left, if the roll is still as it left it. */
+	const UndoHistory history = undoHistories.take(QString::fromUtf8(obs_source_get_uuid(source)));
+	if (!document.sections.isEmpty() && withoutViewState(history.sections) == withoutViewState(document.sections)) {
+		undoStack = history.undo;
+		redoStack = history.redo;
+		refreshUndoButtons();
+	}
 
 	/*
 	 * A new roll starts with a heading, a heading for a run of credits, and the run itself -- the
@@ -1439,6 +1566,13 @@ void DesignerDialog::writeToSource()
 	merged.bundleFonts = document.bundleFonts;
 	merged.fontSubstitutions = document.fontSubstitutions;
 	merged.bundledFonts = document.bundledFonts;
+	merged.markup = document.markup;
+	/* A variable set from outside while this window was open is kept unless the window changed them too. */
+	if (document.variables != savedState.variables)
+		merged.variables = document.variables;
+	else
+		document.variables = merged.variables;
+	merged.endingActions = document.endingActions;
 
 	/*
 	 * Applying is where the roll's fonts are collected, because it is the one moment the content
@@ -1493,7 +1627,9 @@ bool DesignerDialog::isDirty()
 	const DocumentSnapshot now = snapshot();
 	const bool sameExtras =
 		now.stylePresets == savedState.stylePresets && now.backgroundPresets == savedState.backgroundPresets &&
-		now.bundleFonts == savedState.bundleFonts && now.fontSubstitutions == savedState.fontSubstitutions;
+		now.bundleFonts == savedState.bundleFonts && now.fontSubstitutions == savedState.fontSubstitutions &&
+		now.markup == savedState.markup && now.variables == savedState.variables &&
+		now.endingActions == savedState.endingActions;
 	if (!sameExtras)
 		return true;
 
@@ -1641,69 +1777,55 @@ Section *DesignerDialog::sectionAt(const SectionPath &path)
 
 const Section *DesignerDialog::sectionAt(const SectionPath &path) const
 {
-	if (path.index < 0)
-		return nullptr;
-
-	if (path.parent < 0)
-		return path.index < document.sections.size() ? &document.sections.at(path.index) : nullptr;
-
-	if (path.parent >= document.sections.size())
-		return nullptr;
-
-	const std::vector<Section> &children = document.sections.at(path.parent).children;
-	return static_cast<size_t>(path.index) < children.size() ? &children[static_cast<size_t>(path.index)] : nullptr;
+	const Section *section = nullptr;
+	for (int index : path.steps) {
+		const qsizetype count = section ? static_cast<qsizetype>(section->children.size())
+						: document.sections.size();
+		if (index < 0 || index >= count)
+			return nullptr;
+		section = section ? &section->children[static_cast<size_t>(index)] : &document.sections.at(index);
+	}
+	return section;
 }
 
 QVector<DesignerDialog::SectionPath> DesignerDialog::pathsInOrder() const
 {
 	QVector<SectionPath> paths;
-	paths.reserve(document.sections.size());
-
-	for (int index = 0; index < document.sections.size(); ++index) {
-		paths.append(SectionPath{-1, index});
-
-		const std::vector<Section> &children = document.sections.at(index).children;
-		for (int child = 0; child < static_cast<int>(children.size()); ++child)
-			paths.append(SectionPath{index, child});
-	}
-
+	const std::function<void(const SectionPath &)> walk = [&](const SectionPath &path) {
+		paths.append(path);
+		const int count = static_cast<int>(sectionAt(path)->children.size());
+		for (int child = 0; child < count; ++child)
+			walk(path.child(child));
+	};
+	for (int index = 0; index < document.sections.size(); ++index)
+		walk(SectionPath{{index}});
 	return paths;
 }
 
 int DesignerDialog::rowOf(const SectionPath &path) const
 {
-	for (int row = 0; row < rowPaths.size(); ++row) {
-		if (rowPaths.at(row).parent == path.parent && rowPaths.at(row).index == path.index)
-			return row;
-	}
-	return -1;
+	return rowPaths.indexOf(path);
 }
 
 DesignerDialog::SectionPath DesignerDialog::insertSection(const SectionPath &path, const Section &section)
 {
-	/*
-	 * A sticky block never goes inside another one -- the model says so and the loader enforces
-	 * it -- so one dropped into a block lands after it instead of vanishing into it.
-	 */
-	if (path.parent >= 0 && section.type == SectionType::StickyBlock) {
-		const int after = std::min(path.parent + 1, static_cast<int>(document.sections.size()));
-		document.sections.insert(after, section);
-		return SectionPath{-1, after};
-	}
+	if (!path.isValid())
+		return path;
 
-	if (path.parent < 0) {
-		const int at = std::clamp(path.index, 0, static_cast<int>(document.sections.size()));
+	if (path.depth() == 0) {
+		const int at = std::clamp(path.index(), 0, static_cast<int>(document.sections.size()));
 		document.sections.insert(at, section);
-		return SectionPath{-1, at};
+		return SectionPath{{at}};
 	}
 
-	if (path.parent >= document.sections.size())
-		return SectionPath{};
+	/* Past the depth a roll is read back to, it lands after the container instead of inside it. */
+	Section *owner = sectionAt(path.owner());
+	if (!owner || path.depth() >= kMaxSectionDepth)
+		return insertSection(path.owner().sibling(path.owner().index() + 1), section);
 
-	std::vector<Section> &children = document.sections[path.parent].children;
-	const int at = std::clamp(path.index, 0, static_cast<int>(children.size()));
-	children.insert(children.begin() + at, section);
-	return SectionPath{path.parent, at};
+	const int at = std::clamp(path.index(), 0, static_cast<int>(owner->children.size()));
+	owner->children.insert(owner->children.begin() + at, section);
+	return path.sibling(at);
 }
 
 void DesignerDialog::removeSectionAt(const SectionPath &path)
@@ -1711,13 +1833,10 @@ void DesignerDialog::removeSectionAt(const SectionPath &path)
 	if (!sectionAt(path))
 		return;
 
-	if (path.parent < 0) {
-		document.sections.removeAt(path.index);
-		return;
-	}
-
-	std::vector<Section> &children = document.sections[path.parent].children;
-	children.erase(children.begin() + path.index);
+	if (Section *owner = sectionAt(path.owner()))
+		owner->children.erase(owner->children.begin() + path.index());
+	else
+		document.sections.removeAt(path.index());
 }
 
 void DesignerDialog::highlightCurrentSection()
@@ -1727,9 +1846,9 @@ void DesignerDialog::highlightCurrentSection()
 		return;
 	}
 
-	/* Named after what the preview outlines, which for a child is its whole block. */
+	/* Named after what the preview outlines, which for a child is the whole of what holds it. */
 	const int index = highlightFor(currentPath);
-	const Section *outlined = sectionAt(SectionPath{-1, index});
+	const Section *outlined = sectionAt(SectionPath{{index}});
 	preview->setHighlightedSection(index, outlined ? outlined->displayLabel() : QString());
 }
 
@@ -1740,12 +1859,12 @@ int DesignerDialog::highlightFor(const SectionPath &path) const
 	 * part of its block's picture and has no box of its own out there -- so selecting a child
 	 * highlights the block it belongs to.
 	 */
-	return path.parent >= 0 ? path.parent : path.index;
+	return path.steps.value(0, -1);
 }
 
 void DesignerDialog::fillRowItem(QListWidgetItem *item, const SectionPath &path, const Section &section) const
 {
-	const bool block = path.parent < 0 && section.type == SectionType::StickyBlock;
+	const bool block = sectionHoldsSections(section.type);
 	const int held = block ? static_cast<int>(section.children.size()) : 0;
 
 	item->setText(section.displayLabel());
@@ -1753,7 +1872,7 @@ void DesignerDialog::fillRowItem(QListWidgetItem *item, const SectionPath &path,
 	item->setFlags(item->flags() | Qt::ItemIsEditable);
 	item->setData(kTypeRole, static_cast<int>(section.type));
 	item->setData(kVisibleRole, section.visible);
-	item->setData(kDepthRole, path.parent >= 0 ? 1 : 0);
+	item->setData(kDepthRole, path.depth());
 	item->setData(kMarkerRole, section.type == SectionType::Spacer || section.type == SectionType::Action ||
 					   section.type == SectionType::PageBreak);
 	item->setData(kLabelRole, section.label);
@@ -1773,10 +1892,8 @@ void DesignerDialog::fillRowItem(QListWidgetItem *item, const SectionPath &path,
 	item->setData(kBlockRowRole, block && held > 0);
 	item->setData(kFoldRole, block && held > 0 ? (section.childrenCollapsed ? 2 : 1) : 0);
 
-	if (path.parent >= 0) {
-		const Section *owner = sectionAt(SectionPath{-1, path.parent});
-		item->setData(kLastChildRole, owner && path.index + 1 == static_cast<int>(owner->children.size()));
-	}
+	if (const Section *owner = sectionAt(path.owner()))
+		item->setData(kLastChildRole, path.index() + 1 == static_cast<int>(owner->children.size()));
 }
 
 void DesignerDialog::toggleBlockFold(int row)
@@ -1786,7 +1903,7 @@ void DesignerDialog::toggleBlockFold(int row)
 
 	const SectionPath path = rowPaths.at(row);
 	Section *section = sectionAt(path);
-	if (path.parent >= 0 || !section || section->type != SectionType::StickyBlock || section->children.empty())
+	if (!section || !sectionHoldsSections(section->type) || section->children.empty())
 		return;
 
 	/* Whatever is half-typed into the editor belongs to the document before the list is rebuilt. */
@@ -1826,9 +1943,9 @@ void DesignerDialog::refreshSectionList(int selectRow)
 	 * Never a row nothing can see: a selection folded away leaves the editor working on a
 	 * section the list is not showing, so it moves up to the block that folded it.
 	 */
-	if (row >= 0 && row < sectionList->count() && sectionList->item(row)->isHidden() &&
-	    rowPaths.at(row).parent >= 0)
-		row = rowOf(SectionPath{-1, rowPaths.at(row).parent});
+	while (row >= 0 && row < sectionList->count() && sectionList->item(row)->isHidden() &&
+	       rowPaths.at(row).depth() > 0)
+		row = rowOf(rowPaths.at(row).owner());
 	sectionList->setCurrentRow(row);
 	currentRow = row;
 	currentPath = row >= 0 ? rowPaths.at(row) : SectionPath{};
@@ -1860,15 +1977,13 @@ void DesignerDialog::applyRowVisibility()
 		if (filtering) {
 			/* A block is shown when anything in it matches, so a match is never left without its context. */
 			show = matches(item);
-			if (!show && path.parent < 0) {
-				for (int child = row + 1;
-				     child < rowPaths.size() && rowPaths.at(child).parent == path.index; ++child)
-					show = show || matches(sectionList->item(child));
-			}
-		} else if (path.parent >= 0) {
-			/* A folded block's children stay in the list, and out of sight; see toggleBlockFold. */
-			const Section *block = sectionAt(SectionPath{-1, path.parent});
-			show = !(block && block->childrenCollapsed);
+			for (int child = row + 1;
+			     !show && child < rowPaths.size() && rowPaths.at(child).depth() > path.depth(); ++child)
+				show = matches(sectionList->item(child));
+		} else {
+			/* A folded container's rows stay in the list, and out of sight; see toggleBlockFold. */
+			for (SectionPath owner = path.owner(); show && owner.isValid(); owner = owner.owner())
+				show = !sectionAt(owner)->childrenCollapsed;
 		}
 
 		item->setHidden(!show);
@@ -1886,6 +2001,9 @@ DesignerDialog::DocumentSnapshot DesignerDialog::snapshot() const
 				document.bundleFonts,
 				document.bundledFonts,
 				document.fontSubstitutions,
+				document.markup,
+				document.variables,
+				document.endingActions,
 				currentRow};
 }
 
@@ -1929,6 +2047,9 @@ void DesignerDialog::restore(const DocumentSnapshot &state)
 	document.bundleFonts = state.bundleFonts;
 	document.bundledFonts = state.bundledFonts;
 	document.fontSubstitutions = state.fontSubstitutions;
+	document.markup = state.markup;
+	document.variables = state.variables;
+	document.endingActions = state.endingActions;
 
 	/* Cleared first so refreshSectionList cannot write the editor back into a stale row. */
 	currentPath = SectionPath{};
@@ -2110,7 +2231,7 @@ void DesignerDialog::duplicateSection()
 	 * starts from it; Enter keeps it.
 	 */
 	copy.label = moduleText("Designer.NameSection.CopySuffix").arg(section->displayLabel());
-	const SectionPath added = insertSection(SectionPath{currentPath.parent, currentPath.index + 1}, copy);
+	const SectionPath added = insertSection(currentPath.sibling(currentPath.index() + 1), copy);
 	refreshSectionList(-1);
 	refreshSectionList(rowOf(added));
 	schedulePreviewRefresh();
@@ -2156,8 +2277,8 @@ void DesignerDialog::addSectionOfType(SectionType type)
 	 * sticky block is selected joins that block, which is the only reading of "add one here" that
 	 * does not surprise anyone.
 	 */
-	const SectionPath at = currentPath.isValid() ? SectionPath{currentPath.parent, currentPath.index + 1}
-						     : SectionPath{-1, static_cast<int>(document.sections.size())};
+	const SectionPath at = currentPath.isValid() ? currentPath.sibling(currentPath.index() + 1)
+						     : SectionPath{{static_cast<int>(document.sections.size())}};
 
 	const SectionPath added = insertSection(at, Section::makeDefault(type));
 	refreshSectionList(-1);
@@ -2320,19 +2441,12 @@ void DesignerDialog::moveSection(int delta)
 	 * arrow it was clicked on never said it would; dragging is what moves a section between
 	 * containers, where the drop says plainly where it landed.
 	 */
-	const SectionPath target{currentPath.parent, currentPath.index + delta};
+	const SectionPath target = currentPath.sibling(currentPath.index() + delta);
 	if (!sectionAt(currentPath) || !sectionAt(target))
 		return;
 
 	beginUndoStep();
-
-	if (currentPath.parent < 0) {
-		document.sections.swapItemsAt(currentPath.index, target.index);
-	} else {
-		std::vector<Section> &children = document.sections[currentPath.parent].children;
-		std::swap(children[static_cast<size_t>(currentPath.index)],
-			  children[static_cast<size_t>(target.index)]);
-	}
+	std::swap(*sectionAt(currentPath), *sectionAt(target));
 
 	refreshSectionList(-1);
 	refreshSectionList(rowOf(target));
@@ -2352,6 +2466,17 @@ void DesignerDialog::moveSectionTo(int from, int to)
 	if (!moved)
 		return;
 
+	/*
+	 * A container moves with everything in it, which is as many rows as it holds; `to` is counted as
+	 * if only its own row had gone. Dropped among its own rows, it stays where it is.
+	 */
+	int span = 1;
+	while (from + span < count && rowPaths.at(from + span).depth() > fromPath.depth())
+		++span;
+	const int dropped = to > from ? to + 1 : to;
+	if (dropped > from && dropped <= from + span)
+		return;
+
 	const Section section = *moved;
 
 	beginUndoStep();
@@ -2359,33 +2484,30 @@ void DesignerDialog::moveSectionTo(int from, int to)
 
 	/*
 	 * Where it lands is decided by the row it now follows, which is the rule the list is already
-	 * showing: drop something under a sticky block, or under one of that block's own rows, and it
-	 * joins the block; drop it under anything else and it is top-level. Reading the drop off what
-	 * precedes it is what lets one drag both put a section into a block and take it back out,
+	 * showing: drop something under an open container and it becomes the first thing in it; drop it
+	 * under anything else and it follows that, in whatever holds that. Reading the drop off what
+	 * precedes it is what lets one drag both put a section into a container and take it back out,
 	 * without a second gesture to learn.
 	 */
 	const QVector<SectionPath> after = pathsInOrder();
-	const int predecessorRow = std::min(to, static_cast<int>(after.size())) - 1;
+	const int predecessorRow = (dropped > from ? dropped - span : dropped) - 1;
 
-	SectionPath at{-1, 0};
+	SectionPath at{{0}};
 	if (predecessorRow >= 0 && predecessorRow < after.size()) {
-		const SectionPath &before = after.at(predecessorRow);
-		const Section *precedes = sectionAt(before);
-
-		if (before.parent >= 0) {
-			at = SectionPath{before.parent, before.index + 1};
-		} else if (precedes && precedes->type == SectionType::StickyBlock && !precedes->childrenCollapsed) {
-			at = SectionPath{before.index, 0};
-		} else if (precedes && precedes->type == SectionType::StickyBlock) {
-			/*
-			 * Folded, the block is one row that stands for all of it, so the gap under that
-			 * row is the gap under the block -- not the way into a fold the user has just
-			 * put away. Unfolding it is how something is dropped inside it.
-			 */
-			at = SectionPath{-1, before.index + 1};
-		} else {
-			at = SectionPath{-1, before.index + 1};
+		/*
+		 * Folded, a container is one row that stands for all of it, so the gap under that row is the
+		 * gap under the container -- not the way into a fold the user has just put away.
+		 */
+		SectionPath before = after.at(predecessorRow);
+		for (SectionPath owner = before.owner(); owner.isValid(); owner = owner.owner()) {
+			if (sectionAt(owner)->childrenCollapsed)
+				before = owner;
 		}
+
+		const Section *precedes = sectionAt(before);
+		at = sectionHoldsSections(precedes->type) && !precedes->childrenCollapsed
+			     ? before.child(0)
+			     : before.sibling(before.index() + 1);
 	}
 
 	const SectionPath landed = insertSection(at, section);
@@ -2584,6 +2706,8 @@ void DesignerDialog::schedulePreviewRefresh()
 void DesignerDialog::refreshPreview()
 {
 	refreshDirty();
+	if (OBSSourceAutoRelease source = obs_weak_source_get_source(weakSource))
+		document.refreshAmbientVariables(QString::fromUtf8(obs_source_get_name(source)));
 
 	/* Overtakes whatever layout is in flight: it gives up between sections when it sees this. */
 	const uint64_t generation = ++sink->generation;

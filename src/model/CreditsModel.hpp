@@ -109,6 +109,15 @@ enum class SectionType {
 	 * that scrolls -- so a roll can be built once and played either way.
 	 */
 	PageBreak,
+	/*
+	 * A folder: a run of sections laid out one under the next inside the group's own box, hidden,
+	 * folded and kept on one page together. See `Section::children`.
+	 */
+	Group,
+	/* Sections set side by side, each in a share of the row's width. See `Section::cellAlign`. */
+	Row,
+	/* Rows of cells under an optional header row, in columns of their own width and alignment. */
+	Table,
 };
 
 const char *sectionTypeId(SectionType type);
@@ -161,6 +170,13 @@ QVector<BackgroundSlot> backgroundSlotsFor(SectionType type);
  * pair), and lines each led by an icon.
  */
 enum class SectionListContent { Text, Pairs, Logos, Stacks, Cards, Icons };
+
+/* True for the types that hold whole sections in `Section::children`: a sticky block, a group, a row. */
+bool sectionHoldsSections(SectionType type);
+
+/* The most columns a Table may have, and how deep sections may nest. Counts read off a file. */
+constexpr int kMaxTableColumns = 12;
+constexpr int kMaxSectionDepth = 8;
 
 /* True for the two Stacked list types, whose entries are up to four lines rather than a pair. */
 bool sectionStacksLines(SectionType type);
@@ -349,6 +365,71 @@ enum class PageTransition { Cut, Fade, Crossfade, Slide };
 const char *pageTransitionId(PageTransition transition);
 PageTransition pageTransitionFromId(const char *id, PageTransition fallback = PageTransition::Fade);
 
+/* How a list's entries are ordered when the roll is laid out. The entries themselves are never moved. */
+enum class EntrySort { None, Ascending, Descending };
+/* What they are ordered by: the first text, its last word (a surname), or the second text. */
+enum class EntrySortKey { Text, LastWord, Secondary };
+
+const char *entrySortId(EntrySort sort);
+EntrySort entrySortFromId(const char *id, EntrySort fallback = EntrySort::None);
+const char *entrySortKeyId(EntrySortKey key);
+EntrySortKey entrySortKeyFromId(const char *id, EntrySortKey fallback = EntrySortKey::Text);
+
+/*
+ * When a section is in the roll at all.
+ *
+ *   HasContent    - only when it has something to show: text, or a list with an entry in it. A group,
+ *                   row or block is judged by the lists inside it, so a heading over an empty list
+ *                   goes with the list.
+ *   VariableSet   - only when `conditionVariable` has a value.
+ *   VariableEmpty - only when it has none.
+ */
+enum class SectionCondition { Always, HasContent, VariableSet, VariableEmpty };
+
+const char *sectionConditionId(SectionCondition condition);
+SectionCondition sectionConditionFromId(const char *id, SectionCondition fallback = SectionCondition::Always);
+
+/* How a style sets the case of its text. Drawing only: the text itself is left as typed. */
+enum class TextCase { Mixed, Upper, Lower, Title, SmallCaps };
+
+const char *textCaseId(TextCase textCase);
+TextCase textCaseFromId(const char *id, TextCase fallback = TextCase::Mixed);
+
+/* A named value text can refer to as `{name}`. */
+struct Variable {
+	QString name;
+	QString value;
+
+	bool operator==(const Variable &other) const = default;
+};
+
+/*
+ * Marks the model leaves in text for the renderer once markup has been read: a toggle for bold, one
+ * for italic, and a pair around the name of a built-in icon. Private-use code points, so nothing a
+ * user types collides with them.
+ */
+constexpr QChar kMarkBold(0xE000);
+constexpr QChar kMarkItalic(0xE001);
+constexpr QChar kMarkIconOpen(0xE002);
+constexpr QChar kMarkIconClose(0xE003);
+
+/* What a built-in icon is called as a logo path: `icon:twitch`. */
+inline const QString kIconScheme = QStringLiteral("icon:");
+
+/*
+ * `text` with its markup read: `{name}` replaced by the variable's value (an unknown name is left
+ * as typed), `**bold**`, `*italic*` and `{icon:name}` turned into the marks above. A backslash
+ * keeps the character after it literal. `marks` off expands variables and nothing else.
+ */
+QString expandMarkup(const QString &text, const QVector<Variable> &variables, bool marks = true);
+
+/* `text` with the marks taken out again -- what it reads as, for sorting and for comparing. */
+QString withoutMarks(const QString &text);
+
+/* A roll's custom variables as its settings hold them, for a caller that wants nothing else of it. */
+QVector<Variable> loadVariables(obs_data_t *settings);
+void saveVariables(obs_data_t *settings, const QVector<Variable> &variables);
+
 enum class HAlign { Left, Center, Right };
 
 const char *hAlignId(HAlign align);
@@ -535,6 +616,14 @@ struct TextStyle {
 	HAlign align = HAlign::Center;
 	/* Extra space between lines, as a multiplier of the font's natural line height. */
 	double lineSpacing = 1.0;
+	/* Extra space between letters, in pixels; negative tightens. */
+	double letterSpacing = 0.0;
+	TextCase textCase = TextCase::Mixed;
+	/*
+	 * Set a line too long for its column smaller, down to half size, rather than wrapping it. A
+	 * long name in a narrow column stays one line; text with line breaks of its own is left alone.
+	 */
+	bool shrinkToFit = false;
 
 	TextFill fill = TextFill::Solid;
 	GradientSpec gradient;
@@ -560,7 +649,9 @@ struct TextStyle {
 		       bold == other.bold && italic == other.italic && underline == other.underline &&
 		       strikeOut == other.strikeOut && color == other.color && align == other.align &&
 		       qFuzzyCompare(lineSpacing + 1.0, other.lineSpacing + 1.0) && fill == other.fill &&
-		       gradient == other.gradient && outline == other.outline && shadow == other.shadow;
+		       gradient == other.gradient && outline == other.outline && shadow == other.shadow &&
+		       qFuzzyCompare(letterSpacing + 1.0, other.letterSpacing + 1.0) && textCase == other.textCase &&
+		       shrinkToFit == other.shrinkToFit;
 	}
 	bool operator!=(const TextStyle &other) const { return !(*this == other); }
 
@@ -667,6 +758,8 @@ struct LogoRef {
 	LogoPlayback playback;
 
 	bool isEmpty() const { return path.isEmpty(); }
+	/* True when the path names a built-in icon, which is drawn in the ink of the text beside it. */
+	bool isIcon() const { return path.startsWith(kIconScheme); }
 
 	void save(obs_data_t *data) const;
 	void load(obs_data_t *data);
@@ -722,11 +815,29 @@ struct Entry {
 	 * indent means the same thing whatever the list is set to.
 	 */
 	int indent = 0;
+	/*
+	 * A Table's cells past the fourth. The first four columns are the four texts above, in order,
+	 * so a stacked list switched to a table keeps every line as a column and back again.
+	 */
+	QStringList extra;
+
+	/* The text in column `column` of a Table row. */
+	const QString &cell(int column) const;
+	void setCell(int column, const QString &value);
 
 	void save(obs_data_t *data) const;
 	void load(obs_data_t *data);
 
 	bool operator==(const Entry &other) const = default;
+};
+
+/* One column of a Table: its heading, how its cells are aligned, and its share of the width. */
+struct TableColumn {
+	QString header;
+	HAlign align = HAlign::Left;
+	double weight = 1.0;
+
+	bool operator==(const TableColumn &other) const = default;
 };
 
 /*
@@ -1153,7 +1264,30 @@ struct Section {
 	/* Section Divider sections only: everything it draws. See Divider. */
 	Divider divider;
 
-	/* Multi-list sections only. */
+	/*
+	 * Table sections only. Cells are set in `style`, the header row in the secondary style, and the
+	 * columns are held `columnGap` apart. The header row takes the Title panel; rows take the entry
+	 * panels, so a table stripes the way a list does.
+	 */
+	QVector<TableColumn> tableColumns;
+	bool tableHeader = true;
+
+	/*
+	 * List options, all applied when the roll is laid out and none of them to the entries as typed:
+	 * the order, with duplicates (the same texts, whatever their case) dropped, and -- for a
+	 * multi-column list filled down -- columns evened out so the last is not left short.
+	 */
+	EntrySort entrySort = EntrySort::None;
+	EntrySortKey entrySortKey = EntrySortKey::Text;
+	bool dedupeEntries = false;
+	bool balanceColumns = false;
+
+	/* Where the list was imported from -- a file or a link -- and how, so it can be read again. */
+	QString importSource;
+	QStringList importMapping;
+	bool importHeader = false;
+
+	/* Multi-list sections only. A Row and a Table hold their cells `columnGap` apart too. */
 	int columns = 2;
 	int columnGap = 48;
 	/*
@@ -1348,16 +1482,24 @@ struct Section {
 	 * past behind it -- which is why the renderer leaves a hole where it would have been and
 	 * hands the block out as a picture of its own, the same bargain an animated logo strikes.
 	 *
-	 * `children` is what it holds. Any section type may go inside except another sticky block:
-	 * pinning something to something already pinned is a second kind of position with a second
-	 * set of rules, and one level is what the feature is for. The loader drops any that turn up,
-	 * so a hand-written document cannot smuggle one in either.
+	 * `children` is what it holds -- and what a Group and a Row hold. Any section type may go
+	 * inside, another block included: a block inside a block rides with it until its own slot
+	 * reaches its own pin, and pins with it when the outer block stops first (see RollTimeline).
+	 * The loader stops at kMaxSectionDepth levels.
 	 *
 	 * Held as std::vector rather than QVector because this is a member of the very type it holds:
 	 * the standard says a vector may be declared over an incomplete type, and Qt's containers
 	 * make no such promise.
 	 */
 	std::vector<Section> children;
+	/*
+	 * Row sections only: where a cell shorter than the row sits in it. A cell's share of the row's
+	 * width is its own `sectionWidth` against its neighbors', so equal by default.
+	 */
+	StickyAnchor cellAlign = StickyAnchor::Top;
+	/* When the section is in the roll; see SectionCondition. */
+	SectionCondition condition = SectionCondition::Always;
+	QString conditionVariable;
 
 	/*
 	 * When the block shows itself: on its way past with the roll, or only once the roll has gone.
@@ -1543,6 +1685,48 @@ struct Document {
 	double startDelay = 0.0;
 
 	EndingActionConfig endingAction;
+	/* Further actions run when the roll ends, after `endingAction`, each after its own delay. */
+	QVector<EndingActionConfig> endingActions;
+	/*
+	 * A media source whose length the roll is fitted to, by name, when `fitDuration` is on: the
+	 * roll then runs exactly as long as the song. Empty fits to `fitSeconds`.
+	 */
+	QString fitMediaSource;
+
+	/*
+	 * Read `{variables}`, `**bold**`, `*italic*` and `{icon:name}` in text. Off for a roll written
+	 * before any of it existed, whose asterisks and braces mean themselves.
+	 */
+	bool markup = true;
+	/* The roll's own variables, by name. They win over the ones below. */
+	QVector<Variable> variables;
+	/*
+	 * Variables the host supplies -- the date, the scene, the profile -- kept current by whoever
+	 * plays the roll. Never saved: they are facts about the moment, not about the document.
+	 */
+	QVector<Variable> ambientVariables;
+
+	/*
+	 * How long the media source named by fitMediaSource runs, in seconds, or 0 when there is none or
+	 * it has not said. Never saved: whoever plays the roll asks the source and keeps this current.
+	 */
+	double fitMediaSeconds = 0.0;
+
+	/*
+	 * Brings ambientVariables up to now -- the date and the time, and OBS's current scene, profile
+	 * and scene collection, with `sourceName` as {source} -- and says whether any of them changed.
+	 */
+	bool refreshAmbientVariables(const QString &sourceName);
+
+	/* The value `{name}` stands for, or a null string when nothing carries that name. */
+	QString variableValue(const QString &name) const;
+	/* Sets or adds one of the roll's own variables. Returns true when it changed anything. */
+	bool setVariable(const QString &name, const QString &value);
+	/*
+	 * This document as it is drawn: sections whose condition fails hidden, variables and markup
+	 * read into every text, lists sorted and deduplicated. Section indices are unchanged.
+	 */
+	Document resolved() const;
 
 	/* Null when no preset carries that name, including for an empty name. */
 	const TextStyle *findStylePreset(const QString &name) const;
@@ -1750,11 +1934,12 @@ struct Document {
 
 	/*
 	 * The version of the format `save` writes and `load` understands. 1 is everything written
-	 * before versions were recorded; 2 carries bundled fonts compressed and named by their hash.
+	 * before versions were recorded; 2 carries bundled fonts compressed and named by their hash; 3
+	 * reads markup in text unless told not to.
 	 * A document from a newer plugin still loads -- every reader here ignores what it does not
 	 * know -- and says so in the log.
 	 */
-	static constexpr int kSchemaVersion = 2;
+	static constexpr int kSchemaVersion = 3;
 
 	/*
 	 * This document with everything that only moves the finished roll taken out: scroll speed,

@@ -26,6 +26,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cmath>
 #include <cstring>
 
+#include "model/CreditsModel.hpp"
 #include "source/CreditsSource.hpp"
 #include "third-party/obs-websocket-api.h"
 
@@ -101,6 +102,44 @@ void getState(obs_data_t *request, obs_data_t *response, void *)
 	calldata_free(&call);
 }
 
+/*
+ * The roll's own variables, read and written through its settings: that is where they are kept, and
+ * an update is the one way in that OBS makes safe from any thread.
+ */
+void getVariables(obs_data_t *request, obs_data_t *response, void *)
+{
+	OBSSourceAutoRelease source = rollFor(request, response);
+	if (!source)
+		return;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	OBSDataAutoRelease values = obs_data_create();
+	for (const Variable &variable : loadVariables(settings))
+		obs_data_set_string(values, variable.name.toUtf8().constData(), variable.value.toUtf8().constData());
+	obs_data_set_bool(response, "ok", true);
+	obs_data_set_obj(response, "variables", values);
+}
+
+void setVariable(obs_data_t *request, obs_data_t *response, void *)
+{
+	OBSSourceAutoRelease source = rollFor(request, response);
+	if (!source)
+		return;
+
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	Document document;
+	document.variables = loadVariables(settings);
+	const bool named = !QString::fromUtf8(obs_data_get_string(request, "name")).trimmed().isEmpty();
+	if (named && document.setVariable(QString::fromUtf8(obs_data_get_string(request, "name")),
+					  QString::fromUtf8(obs_data_get_string(request, "value")))) {
+		saveVariables(settings, document.variables);
+		obs_source_update(source, settings);
+	}
+	obs_data_set_bool(response, "ok", named);
+	if (!named)
+		obs_data_set_string(response, "error", "name is required");
+}
+
 } // namespace
 
 void registerRollControl()
@@ -128,6 +167,8 @@ void registerRollControl()
 		[](obs_data_t *request, obs_data_t *response, void *) { callProc(request, response, "restart"); },
 		nullptr);
 	obs_websocket_vendor_register_request(vendor, "GetState", getState, nullptr);
+	obs_websocket_vendor_register_request(vendor, "GetVariables", getVariables, nullptr);
+	obs_websocket_vendor_register_request(vendor, "SetVariable", setVariable, nullptr);
 
 	obs_log(LOG_INFO, "credit rolls can be driven over obs-websocket as vendor 'closing-time'");
 }

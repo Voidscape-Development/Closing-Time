@@ -74,6 +74,7 @@ src/
     BridgeArtRenderer.{hpp,cpp} bridge tiling, on top of SvgArt
     DividerArtRenderer.{hpp,cpp} divider part sizing and arm tiling, on top of SvgArt
     ImageEffects.{hpp,cpp} box blur and tinting, shared by both shadow paths
+    Icons.{hpp,cpp}        the built-in icon pack (src/icons, compiled in as a Qt resource)
     FontResolution.{hpp,cpp} registering a document's fonts, standing in for the rest, reporting what is left
   source/
     CreditsSource.{hpp,cpp} obs_source_info: playback, picture residency, draw, hotkeys, properties
@@ -165,6 +166,9 @@ stepping the entry within its own column rather than off it.
 | `SectionDivider` | no entries; lanes of lines and pieces of its own | an ornamental rule, symmetric by default; see below |
 | `Spacer` | nothing | a blank run of `spacerHeight` px |
 | `StickyBlock` | `children`: whole sections of its own | pins to the canvas while the roll runs past behind it; see below |
+| `Group` | `children` | lays them out one under the next inside its own box; see *Containers* |
+| `Row` ("Side by Side") | `children` | one cell each, side by side; see *Containers* |
+| `Table` | entries, read as cells under `tableColumns` | the four texts are the first four cells, `Entry::extra` the rest |
 | `Action` | `actions`: a list of actions, and `actionLine` | a marker with no height that runs its actions when it crosses a line on the canvas; see *Action sections* |
 
 ### Logo rows
@@ -883,6 +887,51 @@ A style's face travels as the face's own name (`style_name`) with `bold` and `it
 beside it rather than instead of it — they are what renders on a machine without that exact face,
 and they are the whole of what a reader older than the picker sees.
 
+### Containers
+
+`sectionHoldsSections` is true for `StickyBlock`, `Group` and `Row`, and `children` nests: a
+container holds containers, to `kMaxSectionDepth`, which is where the loader stops reading rather
+than recursing for as long as a hand-written file tells it to.
+
+Nothing about a child is special. `layoutSection` takes a `Frame` -- the part of the canvas it lays
+out in -- which is the whole canvas for a section in the roll, the container's content box for a
+group's child, and one cell for a row's. A row measures each cell first (the same call, no painter),
+takes the tallest as its height, and lays each out again at the offset `cellAlign` gives it; a cell's
+share of the width is its section's own `sectionWidth` against its neighbors', so the one number
+means "how wide" in both places. Markers in a row take no cell.
+
+A group or a row is one top-level section: one layer, one span for the pager, one cache key (the
+hash covers `children`). That is what keeps a group together on a page, and what makes the
+designer's highlight -- which knows sections by top-level index -- outline the whole container for a
+selected child.
+
+### Variables, markup and conditions
+
+`Document::resolved()` is the document as it is drawn, and the renderer never lays out anything
+else (`documentForDrawing`): `{name}` replaced from `variables` (saved, the roll's own) and then
+`ambientVariables` (never saved; `refreshAmbientVariables` asks the clock and the frontend),
+`*`/`**`/`{icon:}` turned into private-use marker characters, lists deduplicated and sorted, and a
+section whose `condition` fails marked invisible. Indices are unchanged, so everything that names
+a section by index still does. The document that is edited and saved is never touched, which is why
+a sort can be switched off again.
+
+Doing it up front keeps every one of these out of the layout switch. The text primitives read the
+marks (`prepareText`): bold and italic become `QTextLayout` format ranges, and an icon becomes one
+placeholder letter, transparent and letter-spaced to the icon's width, that `paintStyledLayout`
+draws the icon over through `paintInkedArt` -- so wrapping, alignment and measuring need no notion
+of an inline object, and the glyph path of the effects route simply skips those letters.
+`Document::markup` gates all of it and defaults to off for a roll saved before schema 3.
+
+The source re-asks for ambient values once a second (`refreshAmbient`) and lays the roll out again
+only when the *resolved* content changed, so a `{time}` nobody typed costs nothing. A change to
+variables alone, from there or from `SetVariable`, never re-arms a running roll.
+
+### Built-in icons
+
+`src/icons/*.svg` is compiled in through `icons.qrc`. A logo path of `icon:<name>` is rendered by
+`LogoCache` at the height asked for as a white silhouette, and `paintLogo` draws a silhouette
+through the text style's ink rather than as a picture -- the same route a tinted bridge takes.
+
 ## Render pipeline
 
 ```
@@ -1090,9 +1139,13 @@ speed multiplier or a play-once means.
 A roll scrolls past. What it could not do is hold: a closing card that stays on the frame while the
 last of the credits runs up behind it, and then ends the roll when it has been up long enough.
 
-`StickyBlock` is a section that holds other sections (`children`, one level deep — a block inside a
-block is a second kind of position with a second set of rules, and the loader drops any that turns
-up). It is laid into the roll like any other section and takes exactly the room its content would
+A block may sit inside a group, a row or another block. Its placement records the block it rides
+in (`StickyBlockPlacement::parent`), the section it was laid out from and the frame it was laid out
+in, and the timeline carries a nested block with its parent (`carrierTopAt`) until it reaches a pin
+of its own: a parent that pins short of that holds the child where it rests, and lets it go on up
+when the parent is released. A block inside one that is not up is not up, and fades with it.
+
+`StickyBlock` is a section that holds other sections (`children`). It is laid into the roll like any other section and takes exactly the room its content would
 have taken inline, so nothing above or below it moves for the feature, and it travels up with the
 roll until its slot reaches the anchor. Then it detaches.
 
@@ -1650,6 +1703,12 @@ branch off `sectionUsesSecondaryText` and differ only in what the fields are cal
 what makes a spreadsheet of roles and names import into either shape unchanged. Import
 replaces or appends, per a checkbox.
 
+The source can be an http(s) address as well as a file (`readImportSource`); a Google Sheets link
+is rewritten to the sheet's CSV export. The section remembers where its rows came from and how each
+column was read (`importSource`, `importMapping`, `importHeader`), which is all **Re-sync** needs to
+read them again without the dialog. The fetch is Qt Network, on the UI thread, behind a modal
+window -- it is a button the user pressed, not something a roll does by itself.
+
 The mapping sits in a panel beside the preview rather than in a strip above it: one row per
 column, scrolling down as far as the file is wide, so a dozen-column spreadsheet needs no
 sideways scrolling to reach its last column. Each row is labeled with the column's own name
@@ -1825,11 +1884,12 @@ same reason: reporting it would send the user after a font nothing uses.
    a CJK family costs its full size in every scene collection that carries it and may not fit
    under the per-file cap at all. Subsetting means rewriting the font's own tables, and a roll
    that renders every glyph but one is worse than one that reports the family as uncarried.
-2. **Undo does not reach across Apply.** The stack is per-designer-window and starts empty
-   each time the window opens; Cancel still discards everything since the last Apply.
-3. **One ending action per source.** A roll that needs to do two things at its end can put an
-   Action section after its last credit with a line at the top edge, or chain them through the
-   `credits_finished` signal.
+2. **Undo history lasts as long as OBS does.** A roll's undo and redo stacks are handed to the next
+   designer window opened on it (`undoHistories`, keyed by source UUID) when that window finds the
+   roll as the last one left it; they are not written to disk, and a window cancelled with changes
+   unapplied leaves none.
+3. **A nested marker's timing is piecewise.** `cueCrossing` walks the corners of a nested block's
+   path; logos inside nested blocks still start by the roll's own position.
 4. **An animated logo is bounded by what fits in memory.** Every frame is decoded up front at
    the drawn size, so artwork longer than 30 seconds (or 1800 frames, or 256 MB of frames)
    plays only its first part. This is a deliberate trade — see *Animated logos* — but it does
@@ -1845,9 +1905,9 @@ same reason: reporting it would send the user after a font nothing uses.
    different settings per entry is honored; the editor writes one set of settings to every
    logo in a section, because a loop switch on each of twelve sponsor cells is a column of
    checkboxes nobody wants to fill in.
-7. **A sticky block is one level deep.** A block cannot hold another block: pinning something to
-   something already pinned is a second set of pinning rules, not a rendering problem, and nobody
-   has asked for it.
+7. **Inline icons follow the line, not the effects path exactly.** An icon in text is inked as art
+   (`paintInkedArt`), so its outline grows outward the way a logo's does rather than being stroked
+   with the glyphs.
 8. **A panel's outset is bounded by the roll.** A panel paints outside its own box, but the strip is
    exactly as tall as the layout made it — so an outset on the very first or very last section has
    nothing outside the roll to be drawn into and is cut there. The lead-in, the lead-out and a
@@ -1867,6 +1927,12 @@ same reason: reporting it would send the user after a font nothing uses.
    happens.
 
 ### Addressed since the first cut
+
+- Containers (`Group`, `Row`), `Table`, nested sticky blocks, variables and inline markup, the
+  built-in icon pack, typography options (letter spacing, case, shrink to fit), list options (sort,
+  dedupe, balanced columns, conditions, URL import with re-sync), fitting to a media source's
+  length, and a list of further ending actions (`Document::endingActions`, edited from the Roll
+  menu and run from `advance` by their own delays). Undo now outlives the window.
 
 - Three playback features, all of them playback settings rather than content -- `contentOnly` blanks
   them, so changing one lays nothing out again and the source rebuilds only its timeline.

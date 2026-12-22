@@ -109,6 +109,7 @@ QVariant entryStash(const Entry &entry)
 	stash.insert(QStringLiteral("logo"), entry.logo.path);
 	stash.insert(QStringLiteral("logo_height"), entry.logo.maxHeight);
 	stash.insert(QStringLiteral("indent"), entry.indent);
+	stash.insert(QStringLiteral("extra"), entry.extra);
 	return stash;
 }
 
@@ -130,6 +131,7 @@ Entry entryFromStash(const QVariant &value)
 		entry.logo.maxHeight = height;
 
 	entry.indent = stash.value(QStringLiteral("indent")).toInt();
+	entry.extra = stash.value(QStringLiteral("extra")).toStringList();
 
 	return entry;
 }
@@ -179,7 +181,8 @@ const QVector<SectionType> &baseSectionTypes()
 	static const QVector<SectionType> types = {
 		SectionType::Title,       SectionType::Header, SectionType::TextList,  SectionType::Bridged,
 		SectionType::Paragraph,   SectionType::QrCode, SectionType::Spacer,    SectionType::SectionDivider,
-		SectionType::StickyBlock, SectionType::Action, SectionType::PageBreak,
+		SectionType::StickyBlock, SectionType::Action, SectionType::PageBreak, SectionType::Table,
+		SectionType::Group,       SectionType::Row,
 	};
 	return types;
 }
@@ -314,6 +317,27 @@ StyleEditor::StyleEditor(QWidget *parent) : QWidget(parent)
 	capFieldWidth(alignment);
 	layout->addRow(moduleText("Designer.Alignment"), alignment);
 
+	letteringRow = new QWidget(this);
+	auto *letteringLayout = new QHBoxLayout(letteringRow);
+	letteringLayout->setContentsMargins(0, 0, 0, 0);
+	letterSpacing = new QDoubleSpinBox(letteringRow);
+	letterSpacing->setRange(-64.0, 512.0);
+	letterSpacing->setDecimals(1);
+	letterSpacing->setSingleStep(0.5);
+	letterSpacing->setSuffix(QStringLiteral(" px"));
+	letterSpacing->setToolTip(moduleText("Designer.LetterSpacing.Tip"));
+	textCase = new QComboBox(letteringRow);
+	for (TextCase value : {TextCase::Mixed, TextCase::Upper, TextCase::Lower, TextCase::Title, TextCase::SmallCaps})
+		textCase->addItem(moduleText((QByteArray("Designer.TextCase.") + textCaseId(value)).constData()),
+				  static_cast<int>(value));
+	shrinkToFit = new QCheckBox(moduleText("Designer.ShrinkToFit"), letteringRow);
+	shrinkToFit->setToolTip(moduleText("Designer.ShrinkToFit.Tip"));
+	letteringLayout->addWidget(letterSpacing);
+	letteringLayout->addWidget(textCase);
+	letteringLayout->addWidget(shrinkToFit);
+	letteringLayout->addStretch();
+	layout->addRow(moduleText("Designer.Lettering"), letteringRow);
+
 	fillBox = new QComboBox(this);
 	fillBox->addItem(moduleText("Designer.Fill.Solid"), static_cast<int>(TextFill::Solid));
 	fillBox->addItem(moduleText("Designer.Fill.Linear"), static_cast<int>(TextFill::LinearGradient));
@@ -388,6 +412,9 @@ StyleEditor::StyleEditor(QWidget *parent) : QWidget(parent)
 	connect(pixelSize, &QSpinBox::valueChanged, this, notify);
 	connect(alignment, &QComboBox::currentIndexChanged, this, notify);
 	connect(lineSpacing, &QDoubleSpinBox::valueChanged, this, notify);
+	connect(letterSpacing, &QDoubleSpinBox::valueChanged, this, notify);
+	connect(textCase, &QComboBox::currentIndexChanged, this, notify);
+	connect(shrinkToFit, &QCheckBox::toggled, this, notify);
 	connect(colorButton, &ColorButton::colorChanged, this, notify);
 	connect(fillBox, &QComboBox::currentIndexChanged, this, &StyleEditor::onFillChanged);
 	connect(gradientEditor, &GradientEditor::changed, this, [this] {
@@ -450,6 +477,9 @@ void StyleEditor::writeFields(const TextStyle &style)
 	colorButton->setColor(style.color);
 	selectByData(alignment, static_cast<int>(style.align));
 	lineSpacing->setValue(style.lineSpacing);
+	letterSpacing->setValue(style.letterSpacing);
+	selectByData(textCase, static_cast<int>(style.textCase));
+	shrinkToFit->setChecked(style.shrinkToFit);
 
 	selectByData(fillBox, static_cast<int>(style.fill));
 	gradient = style.gradient;
@@ -627,6 +657,9 @@ TextStyle StyleEditor::style() const
 		style.pixelSize = pixelSize->value();
 		style.align = static_cast<HAlign>(alignment->currentData().toInt());
 		style.lineSpacing = lineSpacing->value();
+		style.letterSpacing = letterSpacing->value();
+		style.textCase = static_cast<TextCase>(textCase->currentData().toInt());
+		style.shrinkToFit = shrinkToFit->isChecked();
 	}
 
 	style.color = colorButton->color();
@@ -658,6 +691,7 @@ void StyleEditor::setInkOnly(bool value)
 	form->setRowVisible(fontButton, !inkOnly);
 	form->setRowVisible(sizeRow, !inkOnly);
 	form->setRowVisible(alignment, !inkOnly);
+	form->setRowVisible(letteringRow, !inkOnly);
 
 	/* "Font Color" is the wrong name for the color of a run of dots. */
 	if (auto *label = qobject_cast<QLabel *>(form->labelForField(colorButton)))
@@ -914,6 +948,13 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 	logoBrowse->setText(QStringLiteral("..."));
 	logoLayout->addWidget(logoPath);
 	logoLayout->addWidget(logoBrowse);
+	QToolButton *logoIcon =
+		makeLabeledButton(logoRow, moduleText("Designer.PickIcon"), moduleText("Designer.PickIcon.Tip"));
+	logoLayout->addWidget(logoIcon);
+	connect(logoIcon, &QToolButton::clicked, this, [this] {
+		if (const QString icon = pickIcon(this); !icon.isEmpty())
+			logoPath->setText(icon);
+	});
 	addRow(moduleText("Designer.Logo"), logoRow);
 
 	logoHeight = new QSpinBox(this);
@@ -1072,6 +1113,59 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 	entryGap->setRange(0, 2048);
 	entryGap->setSuffix(QStringLiteral(" px"));
 	addRow(moduleText("Designer.EntryGap"), entryGap);
+
+	/* A row of sections side by side: how a short one sits beside a taller one. */
+	cellAlign = new QComboBox(this);
+	for (StickyAnchor anchor : {StickyAnchor::Top, StickyAnchor::Center, StickyAnchor::Bottom})
+		cellAlign->addItem(moduleText((QByteArray("Designer.CellAlign.") + stickyAnchorId(anchor)).constData()),
+				   static_cast<int>(anchor));
+	addRow(moduleText("Designer.CellAlign"), cellAlign);
+
+	/* A table's columns: their headings, and for each a share of the width and an alignment. */
+	tableHeaders = new QLineEdit(this);
+	tableHeaders->setToolTip(moduleText("Designer.TableHeaders.Tip"));
+	addRow(moduleText("Designer.TableHeaders"), tableHeaders);
+	tableWidths = new QLineEdit(this);
+	tableWidths->setToolTip(moduleText("Designer.TableWidths.Tip"));
+	addRow(moduleText("Designer.TableWidths"), tableWidths);
+	tableAligns = new QLineEdit(this);
+	tableAligns->setToolTip(moduleText("Designer.TableAligns.Tip"));
+	addRow(moduleText("Designer.TableAligns"), tableAligns);
+	tableHeader = new QCheckBox(moduleText("Designer.TableHeader"), this);
+	addRow(QString(), tableHeader);
+
+	/* What the roll does with a list's rows before it draws them. The table keeps them as typed. */
+	entrySort = new QComboBox(this);
+	for (EntrySort sort : {EntrySort::None, EntrySort::Ascending, EntrySort::Descending})
+		entrySort->addItem(moduleText((QByteArray("Designer.EntrySort.") + entrySortId(sort)).constData()),
+				   static_cast<int>(sort));
+	entrySort->setToolTip(moduleText("Designer.EntrySort.Tip"));
+	addRow(moduleText("Designer.EntrySort"), entrySort);
+	entrySortKey = new QComboBox(this);
+	for (EntrySortKey key : {EntrySortKey::Text, EntrySortKey::LastWord, EntrySortKey::Secondary})
+		entrySortKey->addItem(
+			moduleText((QByteArray("Designer.EntrySortKey.") + entrySortKeyId(key)).constData()),
+			static_cast<int>(key));
+	addRow(moduleText("Designer.EntrySortKey"), entrySortKey);
+	dedupeEntries = new QCheckBox(moduleText("Designer.DedupeEntries"), this);
+	dedupeEntries->setToolTip(moduleText("Designer.DedupeEntries.Tip"));
+	addRow(QString(), dedupeEntries);
+	balanceColumns = new QCheckBox(moduleText("Designer.BalanceColumns"), this);
+	balanceColumns->setToolTip(moduleText("Designer.BalanceColumns.Tip"));
+	addRow(QString(), balanceColumns);
+
+	/* When the section is in the roll at all. */
+	condition = new QComboBox(this);
+	for (SectionCondition value : {SectionCondition::Always, SectionCondition::HasContent,
+				       SectionCondition::VariableSet, SectionCondition::VariableEmpty})
+		condition->addItem(
+			moduleText((QByteArray("Designer.Condition.") + sectionConditionId(value)).constData()),
+			static_cast<int>(value));
+	condition->setToolTip(moduleText("Designer.Condition.Tip"));
+	addRow(moduleText("Designer.Condition"), condition);
+	conditionVariable = new QLineEdit(this);
+	conditionVariable->setPlaceholderText(moduleText("Designer.ConditionVariable.Placeholder"));
+	addRow(moduleText("Designer.ConditionVariable"), conditionVariable);
 
 	indentStep = new QSpinBox(this);
 	indentStep->setRange(0, 2048);
@@ -1504,11 +1598,16 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 	 */
 	setLogoButton = addButton(makeLabeledButton(entriesGroup, moduleText("Designer.SetLogo")),
 				  &SectionEditor::browseForEntryLogo);
+	entryIconButton = addButton(makeLabeledButton(entriesGroup, moduleText("Designer.PickIcon"),
+						      moduleText("Designer.PickIcon.Tip")),
+				    [this] { setEntryLogo(pickIcon(this)); });
 	buttons->addStretch();
 	addButton(makeLabeledButton(entriesGroup, moduleText("Designer.ExpandTable"),
 				    moduleText("Designer.ExpandTable.Tip")),
 		  [this] { expandTable(entryTable, moduleText("Designer.Entries")); });
 	addButton(makeLabeledButton(entriesGroup, moduleText("Designer.ImportCsv")), &SectionEditor::importCsv);
+	resyncButton =
+		addButton(makeLabeledButton(entriesGroup, moduleText("Designer.Resync")), &SectionEditor::resyncImport);
 
 	entriesLayout->addLayout(buttons);
 	tabLayout(EditorTab::Content)->addWidget(entriesGroup, 1);
@@ -1649,6 +1748,19 @@ SectionEditor::SectionEditor(QWidget *parent) : QWidget(parent)
 	connect(columnGap, &QSpinBox::valueChanged, this, notify);
 	connect(fillOrder, &QComboBox::currentIndexChanged, this, notify);
 	connect(entryGap, &QSpinBox::valueChanged, this, notify);
+	for (QComboBox *box : {cellAlign, entrySortKey})
+		connect(box, &QComboBox::currentIndexChanged, this, notify);
+	for (QComboBox *box : {entrySort, condition})
+		connect(box, &QComboBox::currentIndexChanged, this, revisitVisibility);
+	for (QCheckBox *box : {tableHeader, dedupeEntries, balanceColumns})
+		connect(box, &QCheckBox::toggled, this, notify);
+	for (QLineEdit *edit : {tableWidths, tableAligns, conditionVariable})
+		connect(edit, &QLineEdit::editingFinished, this, notify);
+	/* The headings are the entry table's own columns, so it is laid out again around them. */
+	connect(tableHeaders, &QLineEdit::editingFinished, this, [this] {
+		relayoutEntryTable(composedType());
+		emitChanged();
+	});
 	connect(indentStep, &QSpinBox::valueChanged, this, notify);
 	connect(contentOffsetX, &QSpinBox::valueChanged, this, notify);
 	connect(subtitleGap, &QSpinBox::valueChanged, this, notify);
@@ -1851,6 +1963,23 @@ void SectionEditor::setSection(const Section &source)
 	columnGap->setValue(source.columnGap);
 	selectByData(fillOrder, source.fillAcross ? 1 : 0);
 	entryGap->setValue(source.entryGap);
+	selectByData(cellAlign, static_cast<int>(source.cellAlign));
+	QStringList headers, widths, aligns;
+	for (const TableColumn &column : source.tableColumns) {
+		headers.append(column.header);
+		widths.append(QString::number(column.weight));
+		aligns.append(QString::fromUtf8(hAlignId(column.align)));
+	}
+	tableHeaders->setText(headers.join(QStringLiteral(", ")));
+	tableWidths->setText(widths.join(QStringLiteral(", ")));
+	tableAligns->setText(aligns.join(QStringLiteral(", ")));
+	tableHeader->setChecked(source.tableHeader);
+	selectByData(entrySort, static_cast<int>(source.entrySort));
+	selectByData(entrySortKey, static_cast<int>(source.entrySortKey));
+	dedupeEntries->setChecked(source.dedupeEntries);
+	balanceColumns->setChecked(source.balanceColumns);
+	selectByData(condition, static_cast<int>(source.condition));
+	conditionVariable->setText(source.conditionVariable);
 	indentStep->setValue(source.indentStep);
 	subtitleGap->setValue(source.subtitleGap);
 	selectByData(subtitleOrder, source.subtitleFirst ? 1 : 0);
@@ -1979,6 +2108,17 @@ Section SectionEditor::section() const
 	result.columnGap = columnGap->value();
 	result.fillAcross = fillOrder->currentData().toInt() == 1;
 	result.entryGap = entryGap->value();
+	result.cellAlign = static_cast<StickyAnchor>(cellAlign->currentData().toInt());
+	/* Kept as they were while the type is something else, like every other field a type does not show. */
+	if (result.type == SectionType::Table)
+		result.tableColumns = typedTableColumns();
+	result.tableHeader = tableHeader->isChecked();
+	result.entrySort = static_cast<EntrySort>(entrySort->currentData().toInt());
+	result.entrySortKey = static_cast<EntrySortKey>(entrySortKey->currentData().toInt());
+	result.dedupeEntries = dedupeEntries->isChecked();
+	result.balanceColumns = balanceColumns->isChecked();
+	result.condition = static_cast<SectionCondition>(condition->currentData().toInt());
+	result.conditionVariable = conditionVariable->text().trimmed();
 	result.indentStep = indentStep->value();
 	result.subtitleGap = subtitleGap->value();
 	result.subtitleFirst = subtitleOrder->currentData().toInt() == 1;
@@ -2091,6 +2231,27 @@ bool formHasVisibleRow(const QFormLayout *form)
 }
 
 } // namespace
+
+QVector<TableColumn> SectionEditor::typedTableColumns() const
+{
+	const auto parts = [](const QLineEdit *edit) {
+		return edit->text().split(QLatin1Char(','));
+	};
+	const QStringList headers = parts(tableHeaders), widths = parts(tableWidths), aligns = parts(tableAligns);
+
+	QVector<TableColumn> columns;
+	for (int i = 0; i < headers.size() && i < kMaxTableColumns; ++i) {
+		const double weight = widths.value(i).trimmed().toDouble();
+		/* An alignment is known by its first letter, so "c", "center" and "Centre" all read. */
+		const QString align = aligns.value(i).trimmed().toLower();
+		columns.append(TableColumn{headers.at(i).trimmed(),
+					   align.startsWith(QLatin1Char('c'))   ? HAlign::Center
+					   : align.startsWith(QLatin1Char('r')) ? HAlign::Right
+										: HAlign::Left,
+					   weight > 0.0 ? weight : 1.0});
+	}
+	return columns;
+}
 
 void SectionEditor::addRow(const QString &label, QWidget *field)
 {
@@ -2496,9 +2657,23 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 * different type out of a list. The two settings that describe a grid follow the count.
 	 */
 	setRowVisible(columns, list);
-	setRowVisible(columnGap, hasColumns);
+	const bool table = type == SectionType::Table;
+	const bool sideBySide = type == SectionType::Row;
+	setRowVisible(columnGap, hasColumns || table || sideBySide);
 	setRowVisible(fillOrder, hasColumns);
 	setRowVisible(entryGap, hasEntries);
+	setRowVisible(cellAlign, sideBySide);
+	for (QWidget *field : {static_cast<QWidget *>(tableHeaders), static_cast<QWidget *>(tableWidths),
+			       static_cast<QWidget *>(tableAligns), static_cast<QWidget *>(tableHeader)})
+		setRowVisible(field, table);
+	setRowVisible(entrySort, hasEntries);
+	setRowVisible(entrySortKey, hasEntries && entrySort->currentData().toInt() != 0);
+	setRowVisible(dedupeEntries, hasEntries);
+	setRowVisible(balanceColumns, hasColumns);
+	const auto when = static_cast<SectionCondition>(condition->currentData().toInt());
+	setRowVisible(condition, type != SectionType::Action && type != SectionType::PageBreak);
+	setRowVisible(conditionVariable,
+		      when == SectionCondition::VariableSet || when == SectionCondition::VariableEmpty);
 	/* A step with no row to step is a setting for nothing: the tabs live in the entry table. */
 	setRowVisible(indentStep, hasEntries);
 	/*
@@ -2567,8 +2742,9 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	 * The same style serves whichever second text the type carries, so the group is titled
 	 * after the one being edited rather than after the Bridged section it was written for.
 	 */
-	secondaryGroup->setVisible(sectionUsesSecondaryText(type));
-	secondaryGroup->setTitle(stacks         ? moduleText("Designer.Line2Style")
+	secondaryGroup->setVisible(sectionUsesSecondaryText(type) || table);
+	secondaryGroup->setTitle(table          ? moduleText("Designer.TableHeaderStyle")
+				 : stacks       ? moduleText("Designer.Line2Style")
 				 : hasSubtitles ? moduleText("Designer.SubtitleStyle")
 						: moduleText("Designer.SecondaryStyle"));
 	/*
@@ -2598,6 +2774,9 @@ void SectionEditor::applyTypeVisibility(SectionType type)
 	entriesGroup->setVisible(hasEntries);
 	/* Nothing for a file picker to fill in when the entries are lines of text. */
 	setLogoButton->setVisible(hasEntries && hasLogos);
+	entryIconButton->setVisible(hasEntries && hasLogos);
+	resyncButton->setVisible(hasEntries && !current.importSource.isEmpty());
+	resyncButton->setToolTip(moduleText("Designer.Resync.Tip").arg(current.importSource));
 
 	dividerEditor->setVisible(divider);
 
@@ -2682,6 +2861,15 @@ void SectionEditor::rebuildEntryTable(SectionType type, bool rowSubtitles)
 		/* No height: an icon is sized by the text it leads. */
 		headers = {moduleText("Designer.Column.Icon"), moduleText("Designer.Column.Text")};
 		break;
+	case SectionType::Table:
+		/* The table's own columns, under their own headings. */
+		for (const TableColumn &column : typedTableColumns())
+			headers.append(column.header.isEmpty()
+					       ? moduleText("Designer.Column.Number").arg(headers.size() + 1)
+					       : column.header);
+		if (headers.isEmpty())
+			headers = {moduleText("Designer.Column.Text")};
+		break;
 
 	default:
 		headers = {moduleText("Designer.Column.Text")};
@@ -2754,6 +2942,12 @@ void SectionEditor::writeEntriesToTable(const Section &source)
 			continue;
 		}
 
+		if (source.type == SectionType::Table) {
+			for (int column = 1; column < entryTable->columnCount() - 1; ++column)
+				entryTable->setItem(row, column, new QTableWidgetItem(entry.cell(column)));
+			continue;
+		}
+
 		/* A stack's four lines, in the order they are drawn. */
 		if (sectionStacksLines(source.type)) {
 			entryTable->setItem(row, 1, new QTableWidgetItem(entry.secondaryText));
@@ -2812,6 +3006,9 @@ void SectionEditor::readEntriesFromTable(Section *target) const
 				entry.text = cell(2);
 				entry.secondaryText = cell(3);
 			}
+		} else if (target->type == SectionType::Table) {
+			for (int column = 0; column < entryTable->columnCount() - 1; ++column)
+				entry.setCell(column, cell(column));
 		} else if (sectionStacksLines(target->type)) {
 			entry.text = cell(0);
 			entry.secondaryText = cell(1);
@@ -2996,9 +3193,15 @@ void SectionEditor::browseForEntryLogo()
 		return;
 
 	const QTableWidgetItem *existing = entryTable->item(row, 0);
-	const QString path = QFileDialog::getOpenFileName(this, moduleText("Designer.ChooseLogo"),
-							  existing ? existing->text() : QString(), imageFilter());
-	if (path.isEmpty())
+	setEntryLogo(QFileDialog::getOpenFileName(this, moduleText("Designer.ChooseLogo"),
+						  existing ? existing->text() : QString(), imageFilter()));
+}
+
+void SectionEditor::setEntryLogo(const QString &path)
+{
+	const SectionType type = composedType();
+	const int row = entryTable->currentRow();
+	if (path.isEmpty() || row < 0)
 		return;
 
 	/*
@@ -3015,13 +3218,33 @@ void SectionEditor::browseForEntryLogo()
 		entryTable->setItem(row, 1, new QTableWidgetItem(QStringLiteral("96")));
 
 	refreshLogoPlayback();
+	emitChanged();
+}
+
+void SectionEditor::resyncImport()
+{
+	Section updated = section();
+	CsvTable table;
+	QString error;
+	if (!readImportSource(updated.importSource, QChar(), &table, &error)) {
+		QMessageBox::warning(this, moduleText("Designer.Resync"),
+				     moduleText("Designer.Resync.Failed").arg(updated.importSource, error));
+		return;
+	}
+	updated.entries = CsvImportDialog::entriesFrom(table, updated.importMapping, updated.importHeader);
+	setSection(updated);
+	emitChanged();
 }
 
 void SectionEditor::importCsv()
 {
 	const SectionType type = composedType();
 
-	CsvImportDialog dialog(type, rowSubtitles->isChecked(), this);
+	QStringList headers;
+	for (const TableColumn &column : typedTableColumns())
+		headers.append(column.header);
+	CsvImportDialog dialog(type, rowSubtitles->isChecked(), this,
+			       type == SectionType::Table ? headers : QStringList());
 	if (dialog.exec() != QDialog::Accepted)
 		return;
 
@@ -3034,6 +3257,10 @@ void SectionEditor::importCsv()
 		updated.entries = imported;
 	else
 		updated.entries += imported;
+	/* Where it came from and how it was read, so Re-sync can read it again. */
+	updated.importSource = dialog.source();
+	updated.importMapping = dialog.mappingIds();
+	updated.importHeader = dialog.hasHeader();
 
 	/* Round-tripping through setSection keeps the table and the model in step. */
 	setSection(updated);

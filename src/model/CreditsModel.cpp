@@ -20,11 +20,17 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "model/DividerDesigns.hpp"
 #include "model/StyleLibrary.hpp"
+#include "util/NaturalOrder.hpp"
+
+#include <obs-frontend-api.h>
 
 #include <obs.hpp>
 #include <plugin-support.h>
 
+#include <QDateTime>
 #include <QFileInfo>
+#include <QLocale>
+#include <QSet>
 
 #include <algorithm>
 #include <cmath>
@@ -111,6 +117,10 @@ const SectionTypeInfo kSectionTypes[] = {
 	{SectionType::Action, "action", "Action", false, false, false, false, false},
 	/* Another marker, read only by a roll played as pages. */
 	{SectionType::PageBreak, "page_break", "Page Break", false, false, false, false, false},
+	/* Containers answer no to everything, as a sticky block does: what they hold answers for itself. */
+	{SectionType::Group, "group", "Group", false, false, false, false, false},
+	{SectionType::Row, "row", "Side by Side", false, false, false, false, false},
+	{SectionType::Table, "table", "Table", true, false, true, false, false},
 };
 
 const SectionTypeInfo &sectionTypeInfo(SectionType type)
@@ -137,6 +147,57 @@ void saveArray(obs_data_t *parent, const char *name, int count, void (*writer)(o
 	}
 	obs_data_set_array(parent, name, array);
 }
+
+/* Every item of the array `name`, in order; nothing when there is no such array. */
+template<typename Visit> void loadArray(obs_data_t *parent, const char *name, Visit visit)
+{
+	OBSDataArrayAutoRelease array = obs_data_get_array(parent, name);
+	const size_t count = array ? obs_data_array_count(array) : 0;
+	for (size_t i = 0; i < count; ++i) {
+		OBSDataAutoRelease item = obs_data_array_item(array, i);
+		visit(item.Get());
+	}
+}
+
+/* A list of strings, written only when it holds any. */
+void saveStrings(obs_data_t *parent, const char *name, const QStringList &values)
+{
+	if (values.isEmpty())
+		return;
+	saveArray(
+		parent, name, values.size(),
+		[](obs_data_t *item, int index, const void *context) {
+			obs_data_set_string(item, "v",
+					    static_cast<const QStringList *>(context)->at(index).toUtf8().constData());
+		},
+		&values);
+}
+
+QStringList loadStrings(obs_data_t *parent, const char *name)
+{
+	QStringList values;
+	loadArray(parent, name,
+		  [&](obs_data_t *item) { values.append(QString::fromUtf8(obs_data_get_string(item, "v"))); });
+	return values;
+}
+
+/* A table of ids for an enum whose values count up from zero. */
+template<typename T, size_t N> T enumFromId(const char *const (&ids)[N], const char *id, T fallback)
+{
+	for (size_t i = 0; id && i < N; ++i) {
+		if (strcmp(ids[i], id) == 0)
+			return static_cast<T>(i);
+	}
+	return fallback;
+}
+
+const char *const kEntrySortIds[] = {"none", "ascending", "descending"};
+const char *const kEntrySortKeyIds[] = {"text", "last_word", "secondary"};
+const char *const kSectionConditionIds[] = {"always", "has_content", "variable_set", "variable_empty"};
+const char *const kTextCaseIds[] = {"mixed", "upper", "lower", "title", "small_caps"};
+
+/* How deep the section being loaded is nested; see kMaxSectionDepth. */
+thread_local int loadDepth = 0;
 
 } // namespace
 
@@ -197,6 +258,151 @@ bool sectionUsesColumns(SectionType type)
 bool sectionUsesSubtitles(SectionType type)
 {
 	return sectionTypeInfo(type).subtitles;
+}
+
+bool sectionHoldsSections(SectionType type)
+{
+	return type == SectionType::StickyBlock || type == SectionType::Group || type == SectionType::Row;
+}
+
+const char *entrySortId(EntrySort sort)
+{
+	return kEntrySortIds[static_cast<int>(sort)];
+}
+
+EntrySort entrySortFromId(const char *id, EntrySort fallback)
+{
+	return enumFromId(kEntrySortIds, id, fallback);
+}
+
+const char *entrySortKeyId(EntrySortKey key)
+{
+	return kEntrySortKeyIds[static_cast<int>(key)];
+}
+
+EntrySortKey entrySortKeyFromId(const char *id, EntrySortKey fallback)
+{
+	return enumFromId(kEntrySortKeyIds, id, fallback);
+}
+
+const char *sectionConditionId(SectionCondition condition)
+{
+	return kSectionConditionIds[static_cast<int>(condition)];
+}
+
+SectionCondition sectionConditionFromId(const char *id, SectionCondition fallback)
+{
+	return enumFromId(kSectionConditionIds, id, fallback);
+}
+
+const char *textCaseId(TextCase textCase)
+{
+	return kTextCaseIds[static_cast<int>(textCase)];
+}
+
+TextCase textCaseFromId(const char *id, TextCase fallback)
+{
+	return enumFromId(kTextCaseIds, id, fallback);
+}
+
+QString expandMarkup(const QString &text, const QVector<Variable> &variables, bool marks)
+{
+	QString out;
+	out.reserve(text.size());
+	bool open[2] = {false, false};
+	const int size = text.size();
+
+	for (int i = 0; i < size; ++i) {
+		const QChar c = text.at(i);
+
+		if (c == QLatin1Char('\\') && i + 1 < size && QStringLiteral("\\{*").contains(text.at(i + 1))) {
+			out += text.at(++i);
+			continue;
+		}
+
+		const int close = c == QLatin1Char('{') ? text.indexOf(QLatin1Char('}'), i) : -1;
+		if (close > i) {
+			const QString name = text.mid(i + 1, close - i - 1).trimmed();
+			if (name.startsWith(kIconScheme)) {
+				if (marks && name.size() > kIconScheme.size()) {
+					out += kMarkIconOpen + name.mid(kIconScheme.size()) + kMarkIconClose;
+					i = close;
+					continue;
+				}
+			} else {
+				const auto found =
+					std::find_if(variables.begin(), variables.end(), [&](const Variable &variable) {
+						return variable.name.compare(name, Qt::CaseInsensitive) == 0;
+					});
+				if (found != variables.end()) {
+					out += found->value;
+					i = close;
+					continue;
+				}
+			}
+		}
+
+		if (marks && c == QLatin1Char('*')) {
+			/* Two stars toggle bold and one italic; a star with a space on the wrong side is a star. */
+			const int bold = i + 1 < size && text.at(i + 1) == c ? 1 : 0;
+			const int length = bold + 1;
+			const bool fits = open[bold] ? (i > 0 && !text.at(i - 1).isSpace())
+						     : (i + length < size && !text.at(i + length).isSpace());
+			if (fits) {
+				out += bold ? kMarkBold : kMarkItalic;
+				open[bold] = !open[bold];
+				i += bold;
+				continue;
+			}
+		}
+
+		out += c;
+	}
+
+	/* A toggle never closed was never markup: its stars go back as they were typed. */
+	for (int bold = 0; bold < 2; ++bold) {
+		const int last = open[bold] ? out.lastIndexOf(bold ? kMarkBold : kMarkItalic) : -1;
+		if (last >= 0)
+			out.replace(last, 1, bold ? QStringLiteral("**") : QStringLiteral("*"));
+	}
+	return out;
+}
+
+QVector<Variable> loadVariables(obs_data_t *settings)
+{
+	QVector<Variable> variables;
+	loadArray(settings, "variables", [&](obs_data_t *item) {
+		const QString name = QString::fromUtf8(obs_data_get_string(item, "name")).trimmed();
+		if (!name.isEmpty())
+			variables.append(Variable{name, QString::fromUtf8(obs_data_get_string(item, "value"))});
+	});
+	return variables;
+}
+
+void saveVariables(obs_data_t *settings, const QVector<Variable> &variables)
+{
+	saveArray(
+		settings, "variables", variables.size(),
+		[](obs_data_t *item, int index, const void *context) {
+			const Variable &variable = static_cast<const QVector<Variable> *>(context)->at(index);
+			obs_data_set_string(item, "name", variable.name.toUtf8().constData());
+			obs_data_set_string(item, "value", variable.value.toUtf8().constData());
+		},
+		&variables);
+}
+
+QString withoutMarks(const QString &text)
+{
+	QString out;
+	out.reserve(text.size());
+	bool icon = false;
+	for (const QChar c : text) {
+		if (c == kMarkIconOpen || c == kMarkIconClose)
+			icon = c == kMarkIconOpen;
+		else if (!icon && c != kMarkBold && c != kMarkItalic)
+			out += c;
+	}
+	return out;
 }
 
 bool sectionStacksLines(SectionType type)
@@ -424,20 +630,24 @@ int qrCapacityBytes(QrErrorCorrection level)
 
 void visitSections(const QVector<Section> &sections, const std::function<void(const Section &)> &visit)
 {
-	for (const Section &section : sections) {
+	const std::function<void(const Section &)> walk = [&](const Section &section) {
 		visit(section);
 		for (const Section &child : section.children)
-			visit(child);
-	}
+			walk(child);
+	};
+	for (const Section &section : sections)
+		walk(section);
 }
 
 void visitSections(QVector<Section> &sections, const std::function<void(Section &)> &visit)
 {
-	for (Section &section : sections) {
+	const std::function<void(Section &)> walk = [&](Section &section) {
 		visit(section);
 		for (Section &child : section.children)
-			visit(child);
-	}
+			walk(child);
+	};
+	for (Section &section : sections)
+		walk(section);
 }
 
 bool sectionStacksSubtitles(const Section &section)
@@ -471,8 +681,13 @@ QVector<BackgroundSlot> backgroundSlotsFor(SectionType type)
 	 * are whole sections, each carrying every slot below in its own right. Offering them here
 	 * would be a second panel for each of them with no rule for which won.
 	 */
-	if (type == SectionType::StickyBlock)
+	if (sectionHoldsSections(type))
 		return used;
+
+	/* A table's rows stripe as a list's do, and its header row is its title. */
+	if (type == SectionType::Table)
+		return used +
+		       QVector<BackgroundSlot>{BackgroundSlot::Entry, BackgroundSlot::EntryAlt, BackgroundSlot::Title};
 
 	/* An Action section has no height, so there is nothing for any panel to be the size of. */
 	if (type == SectionType::Action || type == SectionType::PageBreak)
@@ -978,6 +1193,9 @@ void TextStyle::save(obs_data_t *data) const
 	obs_data_set_int(data, "color", static_cast<long long>(color.rgba()));
 	obs_data_set_string(data, "align", hAlignId(align));
 	obs_data_set_double(data, "line_spacing", lineSpacing);
+	obs_data_set_double(data, "letter_spacing", letterSpacing);
+	obs_data_set_string(data, "text_case", textCaseId(textCase));
+	obs_data_set_bool(data, "shrink_to_fit", shrinkToFit);
 	obs_data_set_string(data, "fill", textFillId(fill));
 
 	OBSDataAutoRelease gradientData = obs_data_create();
@@ -1026,6 +1244,11 @@ void TextStyle::load(obs_data_t *data)
 	lineSpacing = obs_data_get_double(data, "line_spacing");
 	if (lineSpacing <= 0.0)
 		lineSpacing = 1.0;
+
+	/* Absent before typography options existed, and absent reads as none of them. */
+	letterSpacing = std::clamp(obs_data_get_double(data, "letter_spacing"), -64.0, 512.0);
+	textCase = textCaseFromId(obs_data_get_string(data, "text_case"));
+	shrinkToFit = obs_data_get_bool(data, "shrink_to_fit");
 
 	/* Absent in documents written before fills existed, which were all solid color. */
 	fill = textFillFromId(obs_data_get_string(data, "fill"), TextFill::Solid);
@@ -1140,10 +1363,34 @@ void Entry::save(obs_data_t *data) const
 	obs_data_set_string(data, "subtitle", subtitle.toUtf8().constData());
 	obs_data_set_string(data, "secondary_subtitle", secondarySubtitle.toUtf8().constData());
 	obs_data_set_int(data, "indent", indent);
+	saveStrings(data, "extra", extra);
 
 	OBSDataAutoRelease logoData = obs_data_create();
 	logo.save(logoData);
 	obs_data_set_obj(data, "logo", logoData);
+}
+
+const QString &Entry::cell(int column) const
+{
+	static const QString none;
+	const QString *const texts[] = {&text, &secondaryText, &subtitle, &secondarySubtitle};
+	if (column >= 0 && column < kStackLines)
+		return *texts[column];
+	return column >= 0 && column - kStackLines < extra.size() ? extra.at(column - kStackLines) : none;
+}
+
+void Entry::setCell(int column, const QString &value)
+{
+	QString *const texts[] = {&text, &secondaryText, &subtitle, &secondarySubtitle};
+	if (column < 0 || column >= kMaxTableColumns)
+		return;
+	if (column < kStackLines) {
+		*texts[column] = value;
+		return;
+	}
+	while (extra.size() <= column - kStackLines)
+		extra.append(QString());
+	extra[column - kStackLines] = value;
 }
 
 void Entry::load(obs_data_t *data)
@@ -1156,6 +1403,7 @@ void Entry::load(obs_data_t *data)
 	secondarySubtitle = QString::fromUtf8(obs_data_get_string(data, "secondary_subtitle"));
 	/* Absent from anything written before entries could be tabbed, which read as flush. */
 	indent = static_cast<int>(obs_data_get_int(data, "indent"));
+	extra = loadStrings(data, "extra").mid(0, kMaxTableColumns - kStackLines);
 
 	OBSDataAutoRelease logoData = obs_data_get_obj(data, "logo");
 	if (logoData)
@@ -1246,6 +1494,30 @@ void Section::save(obs_data_t *data) const
 		divider.save(dividerData);
 		obs_data_set_obj(data, "divider", dividerData);
 	}
+	if (!tableColumns.isEmpty()) {
+		saveArray(
+			data, "table_columns", tableColumns.size(),
+			[](obs_data_t *item, int index, const void *context) {
+				const TableColumn &column =
+					static_cast<const QVector<TableColumn> *>(context)->at(index);
+				obs_data_set_string(item, "header", column.header.toUtf8().constData());
+				obs_data_set_string(item, "align", hAlignId(column.align));
+				obs_data_set_double(item, "weight", column.weight);
+			},
+			&tableColumns);
+	}
+	obs_data_set_bool(data, "table_header", tableHeader);
+	obs_data_set_string(data, "entry_sort", entrySortId(entrySort));
+	obs_data_set_string(data, "entry_sort_key", entrySortKeyId(entrySortKey));
+	obs_data_set_bool(data, "dedupe_entries", dedupeEntries);
+	obs_data_set_bool(data, "balance_columns", balanceColumns);
+	obs_data_set_string(data, "import_source", importSource.toUtf8().constData());
+	saveStrings(data, "import_mapping", importMapping);
+	obs_data_set_bool(data, "import_header", importHeader);
+	obs_data_set_string(data, "cell_align", stickyAnchorId(cellAlign));
+	obs_data_set_string(data, "condition", sectionConditionId(condition));
+	obs_data_set_string(data, "condition_variable", conditionVariable.toUtf8().constData());
+
 	obs_data_set_int(data, "columns", columns);
 	obs_data_set_int(data, "column_gap", columnGap);
 	obs_data_set_int(data, "entry_gap", entryGap);
@@ -1348,8 +1620,7 @@ void Section::save(obs_data_t *data) const
 	}
 
 	/*
-	 * A sticky block's children are sections, saved by the very same call that saved this one.
-	 * Only one level deep can ever be written, because only one level can ever be held.
+	 * A container's children are sections, saved by the very same call that saved this one.
 	 *
 	 * Written only when there are any: every other section in every document would otherwise
 	 * carry an empty array it has no use for, in settings that are rewritten on every save and
@@ -1419,6 +1690,25 @@ void Section::load(obs_data_t *data)
 	 */
 	bridgeSplit = obs_data_has_user_value(data, "bridge_split") ? obs_data_get_double(data, "bridge_split") : 0.5;
 	bridgeSplit = std::clamp(bridgeSplit, 0.0, 1.0);
+
+	tableColumns.clear();
+	loadArray(data, "table_columns", [&](obs_data_t *item) {
+		if (tableColumns.size() < kMaxTableColumns)
+			tableColumns.append(TableColumn{QString::fromUtf8(obs_data_get_string(item, "header")),
+							hAlignFromId(obs_data_get_string(item, "align"), HAlign::Left),
+							std::clamp(obs_data_get_double(item, "weight"), 0.05, 100.0)});
+	});
+	tableHeader = !obs_data_has_user_value(data, "table_header") || obs_data_get_bool(data, "table_header");
+	entrySort = entrySortFromId(obs_data_get_string(data, "entry_sort"));
+	entrySortKey = entrySortKeyFromId(obs_data_get_string(data, "entry_sort_key"));
+	dedupeEntries = obs_data_get_bool(data, "dedupe_entries");
+	balanceColumns = obs_data_get_bool(data, "balance_columns");
+	importSource = QString::fromUtf8(obs_data_get_string(data, "import_source"));
+	importMapping = loadStrings(data, "import_mapping");
+	importHeader = obs_data_get_bool(data, "import_header");
+	cellAlign = stickyAnchorFromId(obs_data_get_string(data, "cell_align"), StickyAnchor::Top);
+	condition = sectionConditionFromId(obs_data_get_string(data, "condition"));
+	conditionVariable = QString::fromUtf8(obs_data_get_string(data, "condition_variable"));
 
 	columns = static_cast<int>(obs_data_get_int(data, "columns"));
 	columnGap = static_cast<int>(obs_data_get_int(data, "column_gap"));
@@ -1642,27 +1932,12 @@ void Section::load(obs_data_t *data)
 		}
 	}
 
+	/* Children nest, but only so far: a hand-written document is not a reason to recurse without end. */
 	children.clear();
-	OBSDataArrayAutoRelease childArray = obs_data_get_array(data, "children");
-	if (childArray) {
-		const size_t count = obs_data_array_count(childArray);
-		children.reserve(count);
-		for (size_t i = 0; i < count; ++i) {
-			OBSDataAutoRelease item = obs_data_array_item(childArray, i);
-
-			Section child;
-			child.load(item);
-			/*
-			 * A sticky block inside a sticky block is not something the designer can
-			 * make, and is dropped rather than loaded: everything downstream -- the
-			 * layout, the playback, the pinned quad -- is written for one level, and a
-			 * hand-written document is not a reason to find out what two would do.
-			 */
-			if (child.type == SectionType::StickyBlock)
-				continue;
-
-			children.push_back(child);
-		}
+	if (loadDepth < kMaxSectionDepth) {
+		++loadDepth;
+		loadArray(data, "children", [&](obs_data_t *item) { children.emplace_back().load(item); });
+		--loadDepth;
 	}
 }
 
@@ -1956,6 +2231,34 @@ Section Section::makeDefault(SectionType type)
 		section.paddingTop = 0;
 		section.paddingBottom = 0;
 		break;
+	case SectionType::Group:
+		section.children = {makeDefault(SectionType::Header), makeDefault(SectionType::TextList)};
+		section.paddingTop = 0;
+		section.paddingBottom = 0;
+		break;
+	case SectionType::Row:
+		section.children = {makeDefault(SectionType::TextList), makeDefault(SectionType::TextList)};
+		section.paddingTop = 0;
+		section.paddingBottom = 0;
+		break;
+	case SectionType::Table:
+		section.tableColumns = {{QStringLiteral("Team"), HAlign::Left, 3.0},
+					{QStringLiteral("W"), HAlign::Center, 1.0},
+					{QStringLiteral("L"), HAlign::Center, 1.0}};
+		for (const char *team : {"First Team", "Second Team", "Third Team"}) {
+			Entry entry;
+			entry.text = QString::fromUtf8(team);
+			entry.secondaryText = QStringLiteral("0");
+			entry.subtitle = QStringLiteral("0");
+			section.entries.append(entry);
+		}
+		section.style.pixelSize = 30;
+		section.secondaryStyle = section.style;
+		section.secondaryStyle.bold = true;
+		section.useSecondaryStyle = true;
+		section.columnGap = 32;
+		section.sectionWidth = 0.6;
+		break;
 	}
 
 	/*
@@ -2094,6 +2397,8 @@ QString Section::displayLabel() const
 	case SectionType::PageBreak:
 		return QString::fromUtf8(sectionTypeName(type));
 
+	case SectionType::Group:
+	case SectionType::Row:
 	case SectionType::StickyBlock:
 		/*
 		 * Named by what it holds rather than by how long it holds for: the list is a list of
@@ -2108,6 +2413,184 @@ QString Section::displayLabel() const
 	}
 
 	return QStringLiteral("%1 (%2)").arg(QString::fromUtf8(sectionTypeName(type))).arg(entries.size());
+}
+
+QString Document::variableValue(const QString &name) const
+{
+	for (const QVector<Variable> *list : {&variables, &ambientVariables}) {
+		for (const Variable &variable : *list) {
+			if (variable.name.compare(name.trimmed(), Qt::CaseInsensitive) == 0)
+				return variable.value.isNull() ? QStringLiteral("") : variable.value;
+		}
+	}
+	return QString();
+}
+
+bool Document::refreshAmbientVariables(const QString &sourceName)
+{
+	const QDateTime now = QDateTime::currentDateTime();
+	const QLocale locale;
+	const auto owned = [](char *text) {
+		const QString value = QString::fromUtf8(text);
+		bfree(text);
+		return value;
+	};
+	OBSSourceAutoRelease scene = obs_frontend_get_current_scene();
+
+	const QVector<Variable> next = {
+		{QStringLiteral("year"), now.toString(QStringLiteral("yyyy"))},
+		{QStringLiteral("month"), locale.monthName(now.date().month())},
+		{QStringLiteral("day"), QString::number(now.date().day())},
+		{QStringLiteral("weekday"), locale.dayName(now.date().dayOfWeek())},
+		{QStringLiteral("date"), locale.toString(now.date(), QLocale::LongFormat)},
+		{QStringLiteral("time"), locale.toString(now.time(), QLocale::ShortFormat)},
+		{QStringLiteral("scene"), scene ? QString::fromUtf8(obs_source_get_name(scene)) : QString()},
+		{QStringLiteral("profile"), owned(obs_frontend_get_current_profile())},
+		{QStringLiteral("collection"), owned(obs_frontend_get_current_scene_collection())},
+		{QStringLiteral("source"), sourceName},
+	};
+	if (next == ambientVariables)
+		return false;
+	ambientVariables = next;
+	return true;
+}
+
+bool Document::setVariable(const QString &name, const QString &value)
+{
+	const QString key = name.trimmed();
+	if (key.isEmpty())
+		return false;
+	for (Variable &variable : variables) {
+		if (variable.name.compare(key, Qt::CaseInsensitive) == 0) {
+			const bool changed = variable.value != value;
+			variable.value = value;
+			return changed;
+		}
+	}
+	variables.append(Variable{key, value});
+	return true;
+}
+
+namespace {
+
+bool isBlank(const QString &text)
+{
+	return withoutMarks(text).trimmed().isEmpty();
+}
+
+/* Whether a section has anything to show, for SectionCondition::HasContent. */
+bool hasContent(const Section &section)
+{
+	if (sectionHoldsSections(section.type)) {
+		/* Judged by its lists when it has any, so a heading does not keep an empty list's group. */
+		bool lists = false, listed = false, other = false;
+		const std::function<void(const Section &)> walk = [&](const Section &parent) {
+			for (const Section &child : parent.children) {
+				if (!child.visible)
+					continue;
+				if (sectionHoldsSections(child.type)) {
+					walk(child);
+				} else if (sectionUsesEntries(child.type)) {
+					lists = true;
+					listed = listed || hasContent(child);
+				} else {
+					other = other || hasContent(child);
+				}
+			}
+		};
+		walk(section);
+		return lists ? listed : other;
+	}
+	if (sectionUsesEntries(section.type)) {
+		return std::any_of(section.entries.begin(), section.entries.end(), [](const Entry &entry) {
+			return !entry.logo.isEmpty() || !isBlank(entry.text) || !isBlank(entry.secondaryText) ||
+			       !isBlank(entry.subtitle) || !isBlank(entry.secondarySubtitle);
+		});
+	}
+	if (section.type == SectionType::QrCode)
+		return !section.qrText.trimmed().isEmpty();
+	if (sectionUsesText(section.type))
+		return !isBlank(section.text) || !isBlank(section.secondaryText);
+	return !sectionUsesLogos(section.type) || !section.logo.isEmpty();
+}
+
+/* What a list is sorted by. A surname sorts ahead of the rest of the name it ends. */
+QString sortKey(const Entry &entry, EntrySortKey key)
+{
+	const QString text =
+		withoutMarks(key == EntrySortKey::Secondary ? entry.secondaryText : entry.text).simplified();
+	return key == EntrySortKey::LastWord ? text.section(QLatin1Char(' '), -1) + QLatin1Char(' ') + text : text;
+}
+
+void arrangeEntries(Section &section)
+{
+	if (section.dedupeEntries) {
+		QSet<QString> seen;
+		QVector<Entry> kept;
+		for (const Entry &entry : std::as_const(section.entries)) {
+			QString key = entry.logo.path;
+			for (int column = 0; column < kStackLines + entry.extra.size(); ++column)
+				key += QChar(0x1f) + withoutMarks(entry.cell(column)).simplified().toCaseFolded();
+			if (!seen.contains(key)) {
+				seen.insert(key);
+				kept.append(entry);
+			}
+		}
+		section.entries = kept;
+	}
+	if (section.entrySort != EntrySort::None) {
+		const bool descending = section.entrySort == EntrySort::Descending;
+		std::stable_sort(section.entries.begin(), section.entries.end(), [&](const Entry &a, const Entry &b) {
+			const QString left = sortKey(a, section.entrySortKey), right = sortKey(b, section.entrySortKey);
+			return descending ? naturalLess(right, left) : naturalLess(left, right);
+		});
+	}
+}
+
+} // namespace
+
+Document Document::resolved() const
+{
+	Document out = *this;
+	const QVector<Variable> all = variables + ambientVariables;
+
+	const std::function<void(Section &)> walk = [&](Section &section) {
+		for (Section &child : section.children)
+			walk(child);
+
+		if (markup) {
+			const auto read = [&](QString &text) {
+				text = expandMarkup(text, all);
+			};
+			read(section.text);
+			read(section.secondaryText);
+			section.qrText = expandMarkup(section.qrText, all, false);
+			for (TableColumn &column : section.tableColumns)
+				read(column.header);
+			for (Entry &entry : section.entries) {
+				for (QString *text :
+				     {&entry.text, &entry.secondaryText, &entry.subtitle, &entry.secondarySubtitle})
+					read(*text);
+				for (QString &text : entry.extra)
+					read(text);
+			}
+			for (DividerLane &lane : section.divider.lanes) {
+				for (DividerElement &element : lane.elements)
+					read(element.text);
+			}
+		}
+		arrangeEntries(section);
+
+		const bool set = !variableValue(section.conditionVariable).trimmed().isEmpty();
+		const bool shown = section.condition == SectionCondition::Always ||
+				   (section.condition == SectionCondition::HasContent && hasContent(section)) ||
+				   (section.condition == SectionCondition::VariableSet && set) ||
+				   (section.condition == SectionCondition::VariableEmpty && !set);
+		section.visible = section.visible && shown;
+	};
+	for (Section &section : out.sections)
+		walk(section);
+	return out;
 }
 
 const TextStyle *Document::findStylePreset(const QString &name) const
@@ -2690,6 +3173,9 @@ Document Document::contentOnly() const
 	content.manualScroll = false;
 	content.scrollPosition = 0.0;
 	content.endingAction = EndingActionConfig();
+	content.endingActions.clear();
+	content.fitMediaSource.clear();
+	content.fitMediaSeconds = 0.0;
 	/*
 	 * The playback mode, the fit, the edge fade and the page settings all decide when and where
 	 * pictures are shown, never what is in them: pages are cut from the strip as it is laid out, and
@@ -2741,6 +3227,15 @@ void Document::save(obs_data_t *data) const
 	obs_data_set_int(data, "page_margin", pageMargin);
 
 	endingAction.save(data);
+	saveArray(
+		data, "ending_actions", endingActions.size(),
+		[](obs_data_t *item, int index, const void *context) {
+			static_cast<const QVector<EndingActionConfig> *>(context)->at(index).save(item, "");
+		},
+		&endingActions);
+	obs_data_set_string(data, "fit_media_source", fitMediaSource.toUtf8().constData());
+	obs_data_set_bool(data, "markup", markup);
+	saveVariables(data, variables);
 
 	saveArray(
 		data, "style_presets", stylePresets.size(),
@@ -2854,6 +3349,17 @@ void Document::load(obs_data_t *data, bool *migrated)
 	pageMargin = std::clamp(whole("page_margin", 48), 0, 4096);
 
 	endingAction.load(data);
+	endingActions.clear();
+	loadArray(data, "ending_actions", [&](obs_data_t *item) { endingActions.emplace_back().load(item, ""); });
+	fitMediaSource = QString::fromUtf8(obs_data_get_string(data, "fit_media_source"));
+
+	/*
+	 * A roll written before markup existed keeps its asterisks and braces as typed; a new one, and
+	 * one saved since, reads them unless it says otherwise.
+	 */
+	markup = obs_data_has_user_value(data, "markup") ? obs_data_get_bool(data, "markup")
+							 : schema >= 3 || !obs_data_has_user_value(data, "sections");
+	variables = loadVariables(data);
 
 	stylePresets.clear();
 	OBSDataArrayAutoRelease presetArray = obs_data_get_array(data, "style_presets");

@@ -41,6 +41,13 @@ namespace closingtime {
  * a Bridged section offers a left and a right column while a logo list offers a path and a
  * height.
  */
+/*
+ * Reads a delimited table from a file or from an http(s) address. A Google Sheets link is read
+ * through the sheet's CSV export, so the link from the address bar works as it is for a sheet
+ * anyone with the link can view. A null delimiter is guessed from the text.
+ */
+bool readImportSource(const QString &source, QChar delimiter, CsvTable *table, QString *error);
+
 class CsvImportDialog : public QDialog {
 	Q_OBJECT
 
@@ -50,7 +57,17 @@ public:
 	 * has two texts or four. It is passed rather than derived from the type because it is a
 	 * property of the section being imported into, not of its type.
 	 */
-	explicit CsvImportDialog(SectionType targetType, bool rowSubtitles = false, QWidget *parent = nullptr);
+	explicit CsvImportDialog(SectionType targetType, bool rowSubtitles = false, QWidget *parent = nullptr,
+				 const QStringList &tableHeaders = {});
+
+	/* Where the rows came from and how each column was read: what a later re-sync is given. */
+	QString source() const;
+	QStringList mappingIds() const;
+	bool hasHeader() const;
+
+	/* The entries a table makes, each column read as the field `mapping` names for it. */
+	static QVector<Entry> entriesFrom(const CsvTable &table, const QStringList &mapping, bool header,
+					  bool skipEmpty = true);
 
 	/* Valid once the dialog has been accepted. */
 	QVector<Entry> entries() const { return imported; }
@@ -58,7 +75,11 @@ public:
 
 private:
 	/* A field of Entry that a CSV column can be mapped onto. */
-	enum class Field { Ignore, Text, SecondaryText, Subtitle, SecondarySubtitle, LogoPath, LogoHeight };
+	/*
+	 * Saved by number in a section's import mapping, so new ones go at the end. `Cell` and every
+	 * number after it is a column of a Table, counted from its first.
+	 */
+	enum class Field { Ignore, Text, SecondaryText, Subtitle, SecondarySubtitle, LogoPath, LogoHeight, Cell };
 
 	void browse();
 	void reloadFile();
@@ -75,6 +96,7 @@ private:
 
 	SectionType targetType;
 	bool rowSubtitles = false;
+	QStringList tableHeaders;
 
 	QLineEdit *pathEdit = nullptr;
 	QPushButton *browseButton = nullptr;

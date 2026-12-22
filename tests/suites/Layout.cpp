@@ -120,7 +120,9 @@ CT_SUITE(layout_padding, "Padding and the section box, over every section type")
 		 * rather than skipped, because "this type ignores the setting" is exactly the kind of
 		 * thing that should fail here if it ever stops being true quietly.
 		 */
-		const QRectF box = boxOf(narrowDocument, LayoutBox::Kind::Section);
+		/* A container reports its children's boxes ahead of its own, which is the last. */
+		const QVector<QRectF> sectionBoxes = boxesOf(narrowDocument, LayoutBox::Kind::Section);
+		const QRectF box = sectionBoxes.isEmpty() ? QRectF() : sectionBoxes.last();
 		if (type == SectionType::StickyBlock) {
 			checkNear(box.width(), document.width, 1.0, "a sticky block spans the canvas");
 			continue;

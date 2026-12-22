@@ -18,6 +18,7 @@ target_sources(
     suites/AnimatedLogos.cpp
     suites/Backgrounds.cpp
     suites/BridgedRows.cpp
+    suites/Containers.cpp
     suites/Dividers.cpp
     suites/Fonts.cpp
     suites/Layers.cpp
@@ -54,7 +55,7 @@ endif()
 
 set_target_properties(
   closing-time-tests
-  PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+  PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
 )
 
 # One CTest entry for the whole run: the suites share a process and a font database, and the

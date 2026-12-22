@@ -174,6 +174,13 @@ struct StickyBlockPlacement {
 	QImage image;
 	/* The layer the block's picture is, in RollLayout::layers. */
 	int layer = -1;
+	/* The block itself, in the layout's own document: it may sit inside a group, a row or a block. */
+	const Section *source = nullptr;
+	/* The block this one sits inside and rides with -- an index into RollLayout::blocks -- or -1. */
+	int parent = -1;
+	/* The part of the canvas its children are laid out in. */
+	int frameX = 0;
+	int frameWidth = 0;
 
 	/* Everything about how it pins, copied off the section so the compositor reads no model. */
 	StickyEntrance entrance = StickyEntrance::WithRoll;
