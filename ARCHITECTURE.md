@@ -988,8 +988,18 @@ draws the run into a canvas-size float render target in linear light and shows t
 shader's `Composite` technique, which applies opacity and the edge fade. Without this a card half
 way through its fade would show its panel through its type.
 
-What this is not: pieces are a texture each, not packed into atlas pages, so a frame is one draw
-call per visible piece (a few dozen) rather than one per page. And Qt blends antialiased type onto an
+**Atlas pages.** On the GPU a piece is not a texture of its own. `placeOnPage` packs pieces into
+2048x1024 pages in shelves, a clear pixel apart, by copying each uploaded picture into the page
+(`gs_copy_texture_region`), and `QuadBatch` sends the draws that follow one another from the same
+texture as one draw call -- so a screen of names is one call rather than one a name. A place on a page
+is never used twice; a page is released whole once nothing on it has been wanted for two seconds
+(`sweep`), which suits a roll, since what was uploaded together stops being wanted together. Two
+kinds of picture keep a texture to themselves: one taller than 256 rows, and one with ink on its
+edge -- a band of a tall panel, which meets its neighbour exactly only because sampling past a
+texture's edge repeats it, where on a page it would fade into the gap. The price is memory: a page
+is 8 MB however full it is.
+
+Qt blends antialiased type onto an
 opaque surface with gamma correction but onto a transparent one without, so the edges of type over
 an opaque panel are a shade thinner in the QPainter preview than when both were one picture; the GPU
 blends the two in linear light.

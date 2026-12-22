@@ -107,9 +107,34 @@ enum class Phase {
 	Running,
 };
 
-/* One chunk of one layer, on the GPU. */
-struct ChunkTexture {
+/*
+ * A page of the atlas. A roll is hundreds of small pictures -- a line of type each -- and a texture
+ * apiece is a draw call apiece; packed into pages, everything on a page is drawn in one. Pictures are
+ * put down in shelves, left to right and top to bottom, a clear pixel apart, and a place is never used
+ * twice: a page goes all at once, when nothing on it has been wanted for a while. A roll moves one
+ * way, so what shares a page was wanted together and stops being wanted together.
+ */
+constexpr int kPageWidth = 2048;
+constexpr int kPageHeight = 1024;
+/* Taller than this and a picture has a texture to itself: it would waste the shelf it stood on. */
+constexpr int kPageTallest = 256;
+
+struct AtlasPage {
 	gs_texture_t *texture = nullptr;
+	/* Where the next picture goes, and how tall the shelf it goes on has grown. */
+	int x = 0;
+	int y = 0;
+	int shelf = 0;
+	uint64_t lastWanted = 0;
+};
+
+/* One piece of one layer, on the GPU. */
+struct ChunkTexture {
+	/* The page it is on, or a texture of its own when `page` is -1. */
+	gs_texture_t *texture = nullptr;
+	int page = -1;
+	/* Its rectangle in that texture. */
+	QRect at;
 	/* The video frame it was last wanted in; see kTextureGraceNs. */
 	uint64_t lastWanted = 0;
 	/*
@@ -213,6 +238,9 @@ struct CreditsSourceData {
 
 	/* Chunks on the GPU, by chunk key -- shared between layouts, which is what makes a rebuild cheap. */
 	QHash<quint64, ChunkTexture> textures;
+	std::vector<AtlasPage> pages;
+	/* How many draw calls the last frame took; read by get_state, for the tests. */
+	std::atomic<int> draws{0};
 	/* Chunks rasterized and waiting for their upload, by chunk key. */
 	struct ReadyChunk {
 		QImage image;
@@ -471,6 +499,77 @@ gs_texture_t *createTexture(const QImage &image, uint32_t flags)
 				 1, &bits, flags);
 }
 
+/*
+ * Puts a picture on a page of the atlas, and says where. False when it has to have a texture of its
+ * own: it is too big, or it has ink on its edge. A picture cut down to its ink keeps a clear pixel
+ * round it, so one with ink on an edge was cut there -- a band of a tall panel, which meets the next
+ * band exactly because sampling past its edge repeats the edge. On a page it would fade into the gap.
+ *
+ * Graphics thread only; requires an active graphics context.
+ */
+bool placeOnPage(CreditsSourceData *data, const QImage &image, ChunkTexture *placed)
+{
+	const int width = image.width();
+	const int height = image.height();
+	if (width > kPageWidth || height > kPageTallest || image.format() != QImage::Format_ARGB32_Premultiplied)
+		return false;
+
+	const auto *first = reinterpret_cast<const QRgb *>(image.constScanLine(0));
+	const auto *last = reinterpret_cast<const QRgb *>(image.constScanLine(height - 1));
+	for (int x = 0; x < width; ++x) {
+		if (qAlpha(first[x]) || qAlpha(last[x]))
+			return false;
+	}
+	for (int y = 0; y < height; ++y) {
+		const auto *row = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+		if (qAlpha(row[0]) || qAlpha(row[width - 1]))
+			return false;
+	}
+
+	/* The first page with room; a page that is asked and has none on this shelf starts the next. */
+	int index = -1;
+	for (int at = 0; at < static_cast<int>(data->pages.size()) && index < 0; ++at) {
+		AtlasPage &page = data->pages[at];
+		if (!page.texture)
+			continue;
+		if (page.x + width > kPageWidth)
+			page = AtlasPage{page.texture, 0, page.y + page.shelf + 1, 0, page.lastWanted};
+		if (page.y + height <= kPageHeight)
+			index = at;
+	}
+
+	if (index < 0) {
+		const QByteArray clear(kPageWidth * kPageHeight * 4, '\0');
+		const auto *bits = reinterpret_cast<const uint8_t *>(clear.constData());
+		gs_texture_t *texture = gs_texture_create(kPageWidth, kPageHeight, GS_BGRA, 1, &bits, 0);
+		if (!texture)
+			return false;
+
+		const auto free = std::find_if(data->pages.begin(), data->pages.end(),
+					       [](const AtlasPage &page) { return !page.texture; });
+		index = static_cast<int>(free - data->pages.begin());
+		if (free == data->pages.end())
+			data->pages.emplace_back();
+		data->pages[index] = AtlasPage{texture};
+	}
+
+	gs_texture_t *picture = createTexture(image, 0);
+	if (!picture)
+		return false;
+
+	AtlasPage &page = data->pages[index];
+	gs_copy_texture_region(page.texture, static_cast<uint32_t>(page.x), static_cast<uint32_t>(page.y), picture, 0,
+			       0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+	gs_texture_destroy(picture);
+
+	placed->texture = page.texture;
+	placed->page = index;
+	placed->at = QRect(page.x, page.y, width, height);
+	page.x += width + 1;
+	page.shelf = std::max(page.shelf, height);
+	return true;
+}
+
 /* Takes whatever the render thread has finished off its hands. Graphics thread only. */
 void receiveChunks(CreditsSourceData *data)
 {
@@ -504,22 +603,27 @@ bool uploadChunk(CreditsSourceData *data, quint64 key, bool now)
 	if (!now && uploadSpent(data))
 		return false;
 
-	gs_texture_t *texture = createTexture(it->image, 0);
-	if (!texture) {
+	ChunkTexture placed;
+	placed.lastWanted = obs_get_video_frame_time();
+	placed.offset = it->image.offset();
+	if (!placeOnPage(data, it->image, &placed)) {
+		placed.texture = createTexture(it->image, 0);
+		placed.at = QRect(QPoint(0, 0), it->image.size());
+	}
+	if (!placed.texture) {
 		obs_log(LOG_ERROR, "failed to allocate a %dx%d credit roll texture", it->image.width(),
 			it->image.height());
 		/* Not asked for again: a roll too big for the GPU says so once, not once a frame. */
 		data->failed.insert(key);
 	}
 
-	const QPoint pictureOffset = it->image.offset();
 	spendUpload(data, it->image.sizeInBytes());
 	data->ready.erase(it);
 
-	if (!texture)
+	if (!placed.texture)
 		return false;
 
-	data->textures.insert(key, ChunkTexture{texture, obs_get_video_frame_time(), pictureOffset});
+	data->textures.insert(key, placed);
 	return true;
 }
 
@@ -681,31 +785,57 @@ void uploadAhead(CreditsSourceData *data)
 }
 
 /*
- * Lets go of every texture nobody has wanted for a while, and every picture that came back for a
- * chunk nobody wants any more.
+ * Finds, and with `release` lets go of, every texture nobody has wanted for a while and every picture
+ * that came back for a piece nobody wants any more. A piece on a page is wanted as long as anything
+ * on its page is: the page goes whole. Returns whether there was anything to let go of.
  *
- * Graphics thread only; requires an active graphics context.
+ * Graphics thread only; with `release`, requires an active graphics context.
  */
-void evict(CreditsSourceData *data)
+bool sweep(CreditsSourceData *data, bool release)
 {
 	const uint64_t now = obs_get_video_frame_time();
+	const auto old = [now](uint64_t wanted) {
+		return now - wanted > kTextureGraceNs;
+	};
 
-	for (auto it = data->textures.begin(); it != data->textures.end();) {
-		if (now - it->lastWanted > kTextureGraceNs) {
+	for (const ChunkTexture &chunk : std::as_const(data->textures)) {
+		if (chunk.page >= 0)
+			data->pages[chunk.page].lastWanted =
+				std::max(data->pages[chunk.page].lastWanted, chunk.lastWanted);
+	}
+	const auto stale = [&](const ChunkTexture &chunk) {
+		return old(chunk.page < 0 ? chunk.lastWanted : data->pages[chunk.page].lastWanted);
+	};
+	/* A picture still waiting for its upload once the roll has moved past it was wanted too late. */
+	const auto late = [&](const CreditsSourceData::ReadyChunk &chunk) {
+		return old(chunk.lastWanted);
+	};
+
+	const bool any = std::any_of(data->textures.cbegin(), data->textures.cend(), stale) ||
+			 std::any_of(data->ready.cbegin(), data->ready.cend(), late);
+	if (!any || !release)
+		return any;
+
+	data->textures.removeIf([&](auto it) {
+		if (!stale(*it))
+			return false;
+		if (it->page < 0)
 			gs_texture_destroy(it->texture);
-			it = data->textures.erase(it);
-		} else {
-			++it;
+		return true;
+	});
+	for (AtlasPage &page : data->pages) {
+		if (page.texture && old(page.lastWanted)) {
+			gs_texture_destroy(page.texture);
+			page = AtlasPage();
 		}
 	}
+	data->ready.removeIf([&](auto it) { return late(*it); });
+	return true;
+}
 
-	/* A picture still waiting for its upload once the roll has moved past it was wanted too late. */
-	for (auto it = data->ready.begin(); it != data->ready.end();) {
-		if (now - it->lastWanted > kTextureGraceNs)
-			it = data->ready.erase(it);
-		else
-			++it;
-	}
+void evict(CreditsSourceData *data)
+{
+	sweep(data, true);
 }
 
 /*
@@ -722,22 +852,11 @@ void evict(CreditsSourceData *data)
  */
 void evictUnrendered(CreditsSourceData *data)
 {
-	const uint64_t now = obs_get_video_frame_time();
-	if (now - data->lastRendered <= kTextureGraceNs)
-		return;
-
-	const bool stale =
-		std::any_of(data->textures.cbegin(), data->textures.cend(),
-			    [now](const ChunkTexture &chunk) { return now - chunk.lastWanted > kTextureGraceNs; }) ||
-		std::any_of(data->ready.cbegin(), data->ready.cend(),
-			    [now](const CreditsSourceData::ReadyChunk &chunk) {
-				    return now - chunk.lastWanted > kTextureGraceNs;
-			    });
-	if (!stale)
+	if (obs_get_video_frame_time() - data->lastRendered <= kTextureGraceNs || !sweep(data, false))
 		return;
 
 	obs_enter_graphics();
-	evict(data);
+	sweep(data, true);
 	obs_leave_graphics();
 }
 
@@ -756,9 +875,14 @@ void releaseLogoTextures(CreditsSourceData *data)
 /* Graphics thread only; requires an active graphics context. */
 void releaseTextures(CreditsSourceData *data)
 {
-	for (ChunkTexture &chunk : data->textures)
-		gs_texture_destroy(chunk.texture);
+	for (ChunkTexture &chunk : data->textures) {
+		if (chunk.page < 0)
+			gs_texture_destroy(chunk.texture);
+	}
+	for (AtlasPage &page : data->pages)
+		gs_texture_destroy(page.texture);
 	data->textures.clear();
+	data->pages.clear();
 	data->ready.clear();
 	releaseLogoTextures(data);
 }
@@ -1335,7 +1459,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 	/* What the websocket vendor's GetState reports; see RollControl. */
 	proc_handler_add(
 		procs,
-		"void get_state(out string phase, out float time, out float duration, out bool finished, out bool paused)",
+		"void get_state(out string phase, out float time, out float duration, out bool finished, out bool paused, out int draws)",
 		[](void *param, calldata_t *call) {
 			auto *self = static_cast<CreditsSourceData *>(param);
 			std::lock_guard<std::mutex> lock(self->stateMutex);
@@ -1348,6 +1472,7 @@ void *create(obs_data_t *settings, obs_source_t *source)
 			calldata_set_float(call, "duration", self->duration);
 			calldata_set_bool(call, "finished", self->finished);
 			calldata_set_bool(call, "paused", self->paused);
+			calldata_set_int(call, "draws", self->draws);
 		},
 		data);
 
@@ -1705,49 +1830,73 @@ void drawBackground(const QColor &color, int width, int height, bool linear)
 }
 
 /*
- * Draws one textured quad: `target` in canvas pixels, `source` in the texture's own.
+ * Draws textured quads, `target` in canvas pixels and `source` in the texture's own, sending those
+ * that follow one another from the same texture -- the pieces on a page of the atlas -- as one draw.
  *
  * Built vertex by vertex rather than through gs_draw_sprite_subregion, because the scroll position
  * is fractional and that call is not: it takes whole texels, so a picture cut at the canvas's edge
  * would end short of it by the fraction that was dropped -- a sliver along the bottom that content
- * entering from below appears to pop through rather than slide into. Four vertices carrying the
- * fraction in both the positions and the texture coordinates cost nothing per frame and land the
- * edge exactly.
+ * entering from below appears to pop through rather than slide into.
+ *
+ * Inside an effect's pass. `flush` before the pass ends.
  */
-void drawQuad(gs_texture_t *texture, const QRectF &target, const QRectF &source)
-{
-	const double width = gs_texture_get_width(texture);
-	const double height = gs_texture_get_height(texture);
-	if (width <= 0.0 || height <= 0.0 || target.isEmpty())
-		return;
+struct QuadBatch {
+	gs_eparam_t *image = nullptr;
+	gs_texture_t *texture = nullptr;
+	int quads = 0;
+	int draws = 0;
 
-	const auto x0 = static_cast<float>(target.left());
-	const auto x1 = static_cast<float>(target.right());
-	const auto y0 = static_cast<float>(target.top());
-	const auto y1 = static_cast<float>(target.bottom());
-	const auto u0 = static_cast<float>(source.left() / width);
-	const auto u1 = static_cast<float>(source.right() / width);
-	const auto v0 = static_cast<float>(source.top() / height);
-	const auto v1 = static_cast<float>(source.bottom() / height);
+	void add(gs_texture_t *from, const QRectF &target, const QRectF &source)
+	{
+		const double width = gs_texture_get_width(from);
+		const double height = gs_texture_get_height(from);
+		if (width <= 0.0 || height <= 0.0 || target.isEmpty())
+			return;
 
-	/* Vertices in the order libobs builds its own sprites for a triangle strip: tl, tr, bl, br. */
-	gs_render_start(false);
-	gs_texcoord(u0, v0, 0);
-	gs_vertex2f(x0, y0);
-	gs_texcoord(u1, v0, 0);
-	gs_vertex2f(x1, y0);
-	gs_texcoord(u0, v1, 0);
-	gs_vertex2f(x0, y1);
-	gs_texcoord(u1, v1, 0);
-	gs_vertex2f(x1, y1);
-	gs_render_stop(GS_TRISTRIP);
-}
+		/* libobs's immediate buffer holds 512 vertices. */
+		if (from != texture || quads == 85)
+			flush();
+		if (!quads) {
+			texture = from;
+			gs_effect_set_texture(image, from);
+			gs_render_start(false);
+		}
+		++quads;
+
+		const auto x0 = static_cast<float>(target.left());
+		const auto x1 = static_cast<float>(target.right());
+		const auto y0 = static_cast<float>(target.top());
+		const auto y1 = static_cast<float>(target.bottom());
+		const auto u0 = static_cast<float>(source.left() / width);
+		const auto u1 = static_cast<float>(source.right() / width);
+		const auto v0 = static_cast<float>(source.top() / height);
+		const auto v1 = static_cast<float>(source.bottom() / height);
+
+		/* Two triangles, wound as libobs winds its own sprites: tl, tr, bl and bl, tr, br. */
+		const float corners[6][4] = {{x0, y0, u0, v0}, {x1, y0, u1, v0}, {x0, y1, u0, v1},
+					     {x0, y1, u0, v1}, {x1, y0, u1, v0}, {x1, y1, u1, v1}};
+		for (const auto &corner : corners) {
+			gs_texcoord(corner[2], corner[3], 0);
+			gs_vertex2f(corner[0], corner[1]);
+		}
+	}
+
+	void flush()
+	{
+		if (quads) {
+			gs_render_stop(GS_TRIS);
+			++draws;
+		}
+		quads = 0;
+	}
+};
 
 /*
- * The texture a draw takes its pixels from, or null when it is not on the GPU. `offset`, for a
- * chunk, comes back as where the texture sits in the chunk's full rectangle.
+ * The texture a draw takes its pixels from, or null when it is not on the GPU, and `at`, the
+ * rectangle of that texture they are in. `offset`, for a piece, comes back as where that rectangle
+ * sits in the piece's full rows.
  */
-gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoint *offset)
+gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoint *offset, QRect *at)
 {
 	*offset = QPoint();
 
@@ -1756,6 +1905,7 @@ gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoi
 		if (it == data->textures.constEnd())
 			return nullptr;
 		*offset = it->offset;
+		*at = it->at;
 		return it->texture;
 	}
 
@@ -1763,9 +1913,13 @@ gs_texture_t *textureFor(CreditsSourceData *data, const DrawSource &source, QPoi
 		return nullptr;
 
 	const LogoTextures &textures = data->logoTextures.at(source.logo);
-	if (source.kind == DrawSource::Kind::LogoShadow)
-		return textures.shadowShown == source.frame ? textures.shadow : nullptr;
-	return textures.frameShown == source.frame ? textures.frame : nullptr;
+	const bool shadow = source.kind == DrawSource::Kind::LogoShadow;
+	gs_texture_t *texture = shadow ? textures.shadow : textures.frame;
+	if (!texture || (shadow ? textures.shadowShown : textures.frameShown) != source.frame)
+		return nullptr;
+	*at = QRect(0, 0, static_cast<int>(gs_texture_get_width(texture)),
+		    static_cast<int>(gs_texture_get_height(texture)));
+	return texture;
 }
 
 void videoRender(void *raw, gs_effect_t *)
@@ -1858,27 +2012,25 @@ void videoRender(void *raw, gs_effect_t *)
 	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
 	/* The pictures of one run, each over the ones before it, as they are. Inside an effect loop. */
+	QuadBatch batch{imageParam};
 	const auto drawRun = [&](const DrawRun &run) {
 		for (int index = run.begin; index < run.end; ++index) {
 			const DrawItem &item = list.at(index);
 			QPoint offset;
-			gs_texture_t *texture = textureFor(data, item.source, &offset);
+			QRect at;
+			gs_texture_t *texture = textureFor(data, item.source, &offset, &at);
 			if (!texture)
 				continue;
 
-			/* A piece's texture is its ink alone; the draw is fitted to the part of the piece it covers. */
+			/* A piece's picture is its ink alone; the draw is fitted to the part of the piece it covers. */
 			QRectF target = item.target;
 			QRectF source = item.sourceRect;
 			if (item.source.kind == DrawSource::Kind::Chunk &&
-			    !fitToPicture(item, offset,
-					  QSize(static_cast<int>(gs_texture_get_width(texture)),
-						static_cast<int>(gs_texture_get_height(texture))),
-					  &target, &source))
+			    !fitToPicture(item, offset, at.size(), &target, &source))
 				continue;
-
-			gs_effect_set_texture(imageParam, texture);
-			drawQuad(texture, target, source);
+			batch.add(texture, target, source.translated(at.topLeft()));
 		}
+		batch.flush();
 	};
 	const auto setShown = [&](double alpha, bool fading) {
 		if (alphaParam)
@@ -1927,11 +2079,13 @@ void videoRender(void *raw, gs_effect_t *)
 
 		gs_texture_t *flattened = gs_texrender_get_texture(data->scratch);
 		setShown(first.alpha, fades && first.edgeFade);
-		gs_effect_set_texture(imageParam, flattened);
-		while (gs_effect_loop(effect, "Composite"))
-			drawQuad(flattened, QRectF(0, 0, canvasWidth, canvasHeight),
-				 QRectF(0, 0, canvasWidth, canvasHeight));
+		while (gs_effect_loop(effect, "Composite")) {
+			batch.add(flattened, QRectF(0, 0, canvasWidth, canvasHeight),
+				  QRectF(0, 0, canvasWidth, canvasHeight));
+			batch.flush();
+		}
 	}
+	data->draws = batch.draws;
 
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(previousSrgb);

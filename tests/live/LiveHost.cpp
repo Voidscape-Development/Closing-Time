@@ -195,6 +195,8 @@ struct State {
 	std::string phase;
 	double time = 0, duration = 0;
 	bool finished = false, paused = false;
+	/* Draw calls the last rendered frame took. */
+	int draws = 0;
 };
 
 static State stateOf(obs_source_t *source)
@@ -208,6 +210,7 @@ static State stateOf(obs_source_t *source)
 	s.duration = calldata_float(&call, "duration");
 	s.finished = calldata_bool(&call, "finished");
 	s.paused = calldata_bool(&call, "paused");
+	s.draws = static_cast<int>(calldata_int(&call, "draws"));
 	calldata_free(&call);
 	return s;
 }
@@ -725,7 +728,7 @@ int main(int argc, char **argv)
 			renderSource(fast, W, H);
 		}
 		callProc(fast, "start");
-		int blank = 0, frames = 0;
+		int blank = 0, frames = 0, mostDraws = 0;
 		const auto started = std::chrono::steady_clock::now();
 		while (std::chrono::steady_clock::now() - started < std::chrono::seconds(6)) {
 			sleepMs(16);
@@ -737,11 +740,16 @@ int main(int argc, char **argv)
 				++blank;
 				std::printf("     blank at roll time %.3f\n", state.time);
 			}
+			mostDraws = std::max(mostDraws, stateOf(fast).draws);
 		}
 		const State done = stateOf(fast);
 		std::printf("     %d frames checked mid-roll, %d blank; roll time %.2f of %.2f s\n", frames, blank,
 			    done.time, done.duration);
 		check(frames > 20 && blank == 0, "a 300-section roll at 3000 px/s never shows an empty frame");
+		/* A dozen lines are on screen at once, and more than one page only where one fills up. */
+		std::printf("     a frame took at most %d draw calls\n", mostDraws);
+		check(mostDraws >= 1 && mostDraws <= 3,
+		      "the lines on screen are drawn a page at a time, not a line at a time");
 
 		/* Parked and jumped about: how many frames before a far-off position has its pictures. */
 		int worst = 0;
