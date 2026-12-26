@@ -100,6 +100,15 @@ struct DrawRun {
 };
 QVector<DrawRun> drawRuns(const DrawList &list, bool fades);
 
+/*
+ * The same, for whoever can fade a draw as it makes it. `ink` is where a draw's pixels really land --
+ * its picture cut down to its ink, or an empty rectangle when there is nothing to draw -- and a run
+ * none of whose pieces lie over another is not flattened: faded piece by piece it comes to the same
+ * pixels, with no buffer to put it together in.
+ */
+using DrawInk = std::function<QRectF(const DrawItem &)>;
+QVector<DrawRun> drawRuns(const DrawList &list, bool fades, const DrawInk &ink);
+
 /* How the roll is being looked at. */
 struct ComposeView {
 	/* View pixels per roll pixel. Pictures must have been rasterized at the same scale. */

@@ -498,6 +498,17 @@ CT_SUITE(compositor_canvas, "One moment of the roll on the canvas")
 		inside = inside && item.target.top() >= 0.0 && item.target.bottom() <= document.height;
 	check(inside, "and every draw is cut to the canvas");
 
+	/* A layer off the view is passed over whole, and that loses no piece that is on it. */
+	int onCanvas = 0;
+	for (const RollLayer &layer : layout->layers) {
+		for (int chunk = 0; layer.kind == RollLayer::Kind::Section && chunk < layer.chunkCount(); ++chunk) {
+			const ChunkRows rows = chunkRows(layer, chunk, 1.0);
+			const double top = document.height - partway.offset + rows.top;
+			onCanvas += rows.height > 0 && top < document.height && top + rows.height > 0.0;
+		}
+	}
+	checkEq(rolling.size(), onCanvas, "every piece that reaches the canvas is drawn");
+
 	/* Half way through its fade, the card is drawn at half strength, where the pin puts it. */
 	const RollTimeline::BlockSchedule &times = timeline.schedules().at(0);
 	const RollFrame fading = timeline.evaluate(times.enter + 1.0);
@@ -540,6 +551,15 @@ CT_SUITE(compositor_groups, "Pieces that belong together fade as one")
 	const QVector<DrawRun> runs = drawRuns(list, false);
 	check(runs.size() == 1 && runs.first().flatten && runs.first().end - runs.first().begin >= 2,
 	      "the card's panel and its type are one run, put together before it is shown");
+
+	/* Whoever can fade a piece as it draws it need not put together a run whose pieces lie apart. */
+	check(!drawRuns(list, false,
+			[](const DrawItem &item) { return QRectF(0.0, 10.0 * item.source.chunk, 5.0, 5.0); })
+		       .first()
+		       .flatten,
+	      "pieces clear of one another are shown as they are drawn");
+	check(drawRuns(list, false, [](const DrawItem &item) { return item.target; }).first().flatten,
+	      "and pieces that overlap are still put together first");
 
 	const RollRenderer renderer(&stills());
 	QImage canvas(layout->width, document.height, QImage::Format_ARGB32_Premultiplied);
