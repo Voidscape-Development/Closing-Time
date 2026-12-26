@@ -133,6 +133,8 @@ struct PageFrame {
 	/* Where the strip's top edge lands in canvas space for this page, so its content lands where it should. */
 	double stripTop = 0.0;
 	double alpha = 1.0;
+
+	bool operator==(const PageFrame &) const = default;
 };
 
 /* One sticky block at one moment. */
@@ -151,6 +153,8 @@ struct BlockFrame {
 	 * drawn the way the roll is -- edge fade and all.
 	 */
 	bool held = false;
+
+	bool operator==(const BlockFrame &) const = default;
 };
 
 /* Everything that moves, at one moment. */
@@ -171,6 +175,9 @@ struct RollFrame {
 	 */
 	bool paged = false;
 	QVector<PageFrame> pages;
+
+	/* Two equal frames of one layout are drawn alike, which lets a draw list be kept between them. */
+	bool operator==(const RollFrame &) const = default;
 };
 
 /*

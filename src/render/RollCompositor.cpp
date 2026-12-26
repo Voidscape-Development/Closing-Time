@@ -97,6 +97,11 @@ void emitLayer(DrawList *list, const RollLayout &layout, int layerIndex, double 
 	const RollLayer &layer = layout.layers.at(layerIndex);
 	const double width = qCeil(layer.width * view.scale);
 
+	/* A layer wholly off the view is most of a long roll: rejected whole, not piece by piece. */
+	if (originTop + qFloor(layer.pictureTop * view.scale) >= view.clipBottom ||
+	    originTop + qCeil((layer.pictureTop + layer.pictureHeight) * view.scale) <= view.clipTop)
+		return;
+
 	double clipLeft = 0.0;
 	double clipRight = 0.0;
 	if (!revealClip(layer, view, &clipLeft, &clipRight))
@@ -354,6 +359,39 @@ QImage logoImage(const RollLayout &layout, const DrawSource &source)
 		return placement.animation->frames.at(source.frame).image;
 
 	return QImage();
+}
+
+namespace {
+
+/* Whether any two rectangles overlap. Sorted by top, so each is tried only against those starting above its bottom. */
+bool anyOverlap(QVector<QRectF> rects)
+{
+	std::sort(rects.begin(), rects.end(), [](const QRectF &a, const QRectF &b) { return a.top() < b.top(); });
+	for (int i = 0; i < rects.size(); ++i) {
+		for (int j = i + 1; j < rects.size() && rects.at(j).top() < rects.at(i).bottom(); ++j) {
+			if (rects.at(i).intersects(rects.at(j)))
+				return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+QVector<DrawRun> drawRuns(const DrawList &list, bool fades, const DrawInk &ink)
+{
+	QVector<DrawRun> runs = drawRuns(list, fades);
+	for (DrawRun &run : runs) {
+		if (!run.flatten)
+			continue;
+		QVector<QRectF> rects;
+		for (int index = run.begin; index < run.end; ++index) {
+			if (const QRectF rect = ink(list.at(index)); !rect.isEmpty())
+				rects.append(rect);
+		}
+		run.flatten = anyOverlap(std::move(rects));
+	}
+	return runs;
 }
 
 QVector<DrawRun> drawRuns(const DrawList &list, bool fades)

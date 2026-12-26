@@ -236,6 +236,14 @@ struct CreditsSourceData {
 	RollTimeline timeline;
 	std::optional<StagedLayout> staged;
 
+	/* The live layout's last draw list for the canvas, and what it was composed from; see liveList. */
+	struct {
+		RollLayoutPtr layout;
+		RollFrame frame;
+		int canvasHeight = 0;
+		DrawList list;
+	} composed;
+
 	/* Chunks on the GPU, by chunk key -- shared between layouts, which is what makes a rebuild cheap. */
 	QHash<quint64, ChunkTexture> textures;
 	std::vector<AtlasPage> pages;
@@ -360,6 +368,32 @@ RollFrame currentFrame(CreditsSourceData *data, const RollTimeline &timeline)
 		t = data->rollTime;
 	}
 	return timeline.evaluate(t);
+}
+
+/*
+ * What the live layout draws on the canvas at `frame`. A tick plans from this list and the render
+ * that follows draws it, so it is kept: composed again only when the layout, the frame or the canvas
+ * is not what it was. Returned by value, which shares it, so a caller's list is its own whatever is
+ * composed after. Graphics thread only.
+ */
+DrawList liveList(CreditsSourceData *data, const RollFrame &frame, int canvasHeight)
+{
+	auto &kept = data->composed;
+	if (kept.layout != data->live || kept.canvasHeight != canvasHeight || !(kept.frame == frame))
+		kept = {data->live, frame, canvasHeight,
+			composeFrame(*data->live, frame, ComposeView::canvas(frame, canvasHeight))};
+	return kept.list;
+}
+
+/*
+ * Whether a later frame can show a piece the strip below the canvas does not hold: a card, which
+ * comes up where the timeline puts it, a page, or a divider that has not begun to draw itself on.
+ */
+bool needsLookahead(const RollLayout &layout, const RollFrame &frame)
+{
+	return frame.paged || !layout.blocks.isEmpty() ||
+	       std::any_of(layout.layers.begin(), layout.layers.end(),
+			   [](const RollLayer &layer) { return layer.reveal.active(); });
 }
 
 /* ------------------------------------------------------------------ strip rebuilding */
@@ -730,7 +764,7 @@ void planPictures(CreditsSourceData *data)
 	if (data->live) {
 		const RollLayoutPtr &layout = data->live;
 		const RollFrame frame = currentFrame(data, data->timeline);
-		consider(layout, composeFrame(*layout, frame, ComposeView::canvas(frame, canvasHeight)), 0.0, false);
+		consider(layout, liveList(data, frame, canvasHeight), 0.0, false);
 
 		if (looking) {
 			ComposeView ahead = ComposeView::canvas(frame, canvasHeight);
@@ -747,11 +781,15 @@ void planPictures(CreditsSourceData *data)
 			}
 
 			if (running && !data->document.manualScroll) {
-				for (double seconds : {1.0, 2.0, kLookaheadSeconds}) {
-					const RollFrame later = data->timeline.evaluate(t + seconds);
-					consider(layout,
-						 composeFrame(*layout, later, ComposeView::canvas(later, canvasHeight)),
-						 seconds, false);
+				/* A roll that only scrolls is covered by the strip just asked for. */
+				if (needsLookahead(*layout, frame)) {
+					for (double seconds : {1.0, 2.0, kLookaheadSeconds}) {
+						const RollFrame later = data->timeline.evaluate(t + seconds);
+						consider(layout,
+							 composeFrame(*layout, later,
+								      ComposeView::canvas(later, canvasHeight)),
+							 seconds, false);
+					}
 				}
 
 				const double travel = data->timeline.travelTime();
@@ -1954,7 +1992,7 @@ void videoRender(void *raw, gs_effect_t *)
 	}
 
 	const RollFrame frame = currentFrame(data, data->timeline);
-	const DrawList list = composeFrame(*data->live, frame, ComposeView::canvas(frame, canvasHeight));
+	const DrawList list = liveList(data, frame, canvasHeight);
 
 	/*
 	 * What is on the canvas now goes up now, whatever the budget says. A picture that is not back
@@ -2013,22 +2051,26 @@ void videoRender(void *raw, gs_effect_t *)
 
 	/* The pictures of one run, each over the ones before it, as they are. Inside an effect loop. */
 	QuadBatch batch{imageParam};
+	/* The draw to make of an item: null when it has no picture, or none of it falls on the picture. */
+	const auto fit = [&](const DrawItem &item, QRectF *target, QRectF *source) -> gs_texture_t * {
+		QPoint offset;
+		QRect at;
+		gs_texture_t *texture = textureFor(data, item.source, &offset, &at);
+		/* A piece's picture is its ink alone; the draw is fitted to the part of the piece it covers. */
+		*target = item.target;
+		*source = item.sourceRect;
+		if (!texture || (item.source.kind == DrawSource::Kind::Chunk &&
+				 !fitToPicture(item, offset, at.size(), target, source)))
+			return nullptr;
+		source->translate(at.topLeft());
+		return texture;
+	};
 	const auto drawRun = [&](const DrawRun &run) {
 		for (int index = run.begin; index < run.end; ++index) {
-			const DrawItem &item = list.at(index);
-			QPoint offset;
-			QRect at;
-			gs_texture_t *texture = textureFor(data, item.source, &offset, &at);
-			if (!texture)
-				continue;
-
-			/* A piece's picture is its ink alone; the draw is fitted to the part of the piece it covers. */
-			QRectF target = item.target;
-			QRectF source = item.sourceRect;
-			if (item.source.kind == DrawSource::Kind::Chunk &&
-			    !fitToPicture(item, offset, at.size(), &target, &source))
-				continue;
-			batch.add(texture, target, source.translated(at.topLeft()));
+			QRectF target;
+			QRectF source;
+			if (gs_texture_t *texture = fit(list.at(index), &target, &source))
+				batch.add(texture, target, source);
 		}
 		batch.flush();
 	};
@@ -2049,12 +2091,18 @@ void videoRender(void *raw, gs_effect_t *)
 	 * Drawn straight to the frame that is right as long as each is drawn whole. A run that is shown
 	 * at less than full strength, or fades toward the frame's edges, is not: a faded line over a
 	 * faded panel lets the panel through the line. So such a run is put together first, in linear
-	 * light as the frame is, in a float target the size of the canvas, and that is shown faded.
+	 * light as the frame is, in a float target the size of the canvas, and that is shown faded --
+	 * unless none of its pieces lies over another, when fading each as it is drawn is the same thing.
 	 */
-	for (const DrawRun &run : drawRuns(list, fades)) {
+	const auto ink = [&](const DrawItem &item) {
+		QRectF target;
+		QRectF source;
+		return fit(item, &target, &source) ? target : QRectF();
+	};
+	for (const DrawRun &run : drawRuns(list, fades, ink)) {
 		const DrawItem &first = list.at(run.begin);
 		if (!run.flatten || !alphaParam) {
-			setShown(first.alpha, false);
+			setShown(first.alpha, fades && first.edgeFade);
 			while (gs_effect_loop(effect, "Draw"))
 				drawRun(run);
 			continue;

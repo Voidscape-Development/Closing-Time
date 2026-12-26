@@ -988,6 +988,12 @@ draws the run into a canvas-size float render target in linear light and shows t
 shader's `Composite` technique, which applies opacity and the edge fade. Without this a card half
 way through its fade would show its panel through its type.
 
+Putting a run together is only needed where its pieces lie over one another. The source asks
+`drawRuns` with where each piece's ink really lands -- its picture, cut down -- and a run in which
+no two of those overlap is drawn straight on, each piece faded by the `Draw` technique as it goes:
+the same pixels without a canvas-size pass. A roll of plain type with an edge fade is the usual
+case. The QPainter consumers still put every such run together, which comes to the same thing.
+
 **Atlas pages.** On the GPU a piece is not a texture of its own. `placeOnPage` packs pieces into
 2048x1024 pages in shelves, a clear pixel apart, by copying each uploaded picture into the page
 (`gs_copy_texture_region`), and `QuadBatch` sends the draws that follow one another from the same
@@ -1074,6 +1080,12 @@ the canvas now, then the strip from a little above the frame to four seconds of 
 chunk as urgent as it is near, then the frame one, two and four seconds out -- which is what catches a
 card about to come up -- and, for a loop nearing the end of a pass, the opening of the next. A source
 nobody is looking at asks only for what is on its canvas now.
+
+The frames ahead are composed only for a roll that has something the strip cannot answer for: a
+card, pages, or a divider that draws itself on (`needsLookahead`). `composeFrame` passes over a
+layer that is wholly off the view without asking its pieces, and the canvas's own draw list is
+composed once for a tick and the render that follows it (`liveList`), kept for as long as the
+layout, the frame and the canvas height are what they were.
 
 **Residency.** Textures are kept by chunk key rather than by layout, so a rebuilt roll finds every
 section it did not change already on the GPU. A piece drawn in this frame goes up whatever the budget
