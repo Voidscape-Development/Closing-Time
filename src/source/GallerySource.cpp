@@ -21,6 +21,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <obs.hpp>
+#include <util/platform.h>
 
 #include <QDir>
 #include <QFileInfo>
@@ -50,7 +51,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  * Audio: a source that mixes its children (OBS_SOURCE_COMPOSITE) gets no fader in the mixer, so the
  * gallery is an ordinary audio source instead. A video item is kept out of the mix itself, its
  * samples are tapped as they are decoded, and the gallery passes them on as its own, faded in and
- * out alongside the picture. Only the newest item is heard: one replaced mid-play goes quiet at once.
+ * out alongside the picture.
+ *
+ * Two videos can be heard at once -- the one up and the one it replaced, fading out under it -- and
+ * they arrive in chunks of their own, on threads of their own. Each is queued, and what both have
+ * is summed and passed on under the newer one's timestamps. Nothing waits unless both are actually
+ * delivering, so a video on its own goes straight through, and during a crossfade the newer one is
+ * held for less than one chunk of the older.
  */
 
 namespace closingtime {
@@ -123,16 +130,36 @@ struct Gallery {
 	bool leaveAtEnd = false;
 	double elapsed = 0.0;
 
-	/* The video whose audio is passed on. `gain` belongs to the audio thread. */
-	OBSSourceAutoRelease heard;
-	float gain = 0.0f;
-	std::atomic<float> gainTarget{0.0f};
-	std::atomic<float> gainPerSecond{0.0f};
-	std::vector<float> scratch[MAX_AUDIO_CHANNELS];
+	/* The videos being heard: [0] the one up, [1] the one it replaced. Under `audioMutex`. */
+	struct Stream {
+		OBSSourceAutoRelease source;
+		float gain = 0.0f;
+		float target = 0.0f;
+		float perSecond = 0.0f;
+		/* Samples not passed on yet, gain applied; `timestamp` is the first one's. */
+		std::vector<float> queue[MAX_AUDIO_CHANNELS];
+		uint64_t timestamp = 0;
+		uint64_t heardAt = 0;
+		/* Seconds until one fading out is let go of; the picture side's to count. */
+		double dropIn = 0.0;
+
+		bool silent() const { return gain <= 0.0f && target <= 0.0f; }
+		void fadeOut(uint32_t ms)
+		{
+			target = 0.0f;
+			perSecond = 1000.0f / float(std::max(ms, 1u));
+			dropIn = ms / 1000.0;
+		}
+	};
+	Stream streams[2];
+	/* A leaf: taken on the audio threads, and never held across a call that waits for one. */
+	std::mutex audioMutex;
+	std::vector<float> mixed[MAX_AUDIO_CHANNELS];
 
 	obs_hotkey_id nextHotkey = OBS_INVALID_HOTKEY_ID;
 	obs_hotkey_id clearHotkey = OBS_INVALID_HOTKEY_ID;
 
+	void drop(Stream &stream);
 	void listen(obs_source_t *to, uint32_t fadeMs);
 	void go(Slot &to, obs_source_t *dest);
 	void present(const QString &file, const QString &end, double after);
@@ -141,52 +168,104 @@ struct Gallery {
 	void syncSlot(Slot &slot, const char *key, obs_data_t *settings);
 };
 
-void audioCapture(void *param, obs_source_t *, const struct audio_data *audio, bool)
+/* How long one stream waits on another that has gone quiet before going on without it. */
+constexpr uint64_t kPatienceNs = 50'000'000;
+
+void audioCapture(void *param, obs_source_t *source, const struct audio_data *audio, bool)
 {
 	auto *gallery = static_cast<Gallery *>(param);
 	obs_audio_info info{};
 	if (!obs_get_audio_info(&info) || !audio->frames)
 		return;
 
-	const float target = gallery->gainTarget;
-	const float step = gallery->gainPerSecond * float(audio->frames) / float(info.samples_per_sec);
-	const float from = gallery->gain;
-	const float to = target > from ? std::min(target, from + step) : std::max(target, from - step);
-	gallery->gain = to;
+	std::lock_guard lock(gallery->audioMutex);
+	Gallery::Stream *streams = gallery->streams;
+	Gallery::Stream *own = streams[0].source == source ? &streams[0] : &streams[1];
+	if (own->source != source || own->silent())
+		return;
+	const Gallery::Stream &other = streams[own == streams ? 1 : 0];
+	const size_t channels = get_audio_channels(info.speakers);
+
+	const float step = own->perSecond * float(audio->frames) / float(info.samples_per_sec);
+	const float from = own->gain;
+	const float to = own->target > from ? std::min(own->target, from + step) : std::max(own->target, from - step);
+	own->gain = to;
+	if (own->queue[0].empty())
+		own->timestamp = audio->timestamp;
+	const uint64_t now = os_gettime_ns();
+	own->heardAt = now;
+	for (size_t channel = 0; channel < channels; ++channel) {
+		const auto *in = reinterpret_cast<const float *>(audio->data[channel]);
+		std::vector<float> &queue = own->queue[channel];
+		for (uint32_t i = 0; i < audio->frames; ++i)
+			queue.push_back(in ? in[i] * (from + (to - from) * float(i) / float(audio->frames)) : 0.0f);
+	}
+
+	/*
+	 * Only what both have, while the other is delivering; all of it otherwise. An eighth of a second
+	 * queued means the other is not keeping up, whatever it says.
+	 */
+	const size_t mine = own->queue[0].size();
+	const size_t theirs = other.queue[0].size();
+	const bool wait = mine < info.samples_per_sec / 8 &&
+			  (theirs || (!other.silent() && now - other.heardAt < kPatienceNs));
+	const size_t frames = wait ? std::min(mine, theirs) : mine;
+	if (!frames)
+		return;
 
 	obs_source_audio out{};
-	out.frames = audio->frames;
+	out.frames = uint32_t(frames);
 	out.speakers = info.speakers;
 	out.format = AUDIO_FORMAT_FLOAT_PLANAR;
 	out.samples_per_sec = info.samples_per_sec;
-	out.timestamp = audio->timestamp;
-	for (size_t channel = 0; channel < get_audio_channels(info.speakers); ++channel) {
-		const auto *in = reinterpret_cast<const float *>(audio->data[channel]);
-		if (!in)
-			continue;
-		std::vector<float> &buffer = gallery->scratch[channel];
-		buffer.resize(audio->frames);
-		for (uint32_t i = 0; i < audio->frames; ++i)
-			buffer[i] = in[i] * (from + (to - from) * float(i) / float(audio->frames));
-		out.data[channel] = reinterpret_cast<const uint8_t *>(buffer.data());
+	/* The one that is up keeps its own clock, so its sound stays with its picture. */
+	out.timestamp = (streams[0].queue[0].empty() ? streams[1] : streams[0]).timestamp;
+	for (size_t channel = 0; channel < channels; ++channel) {
+		std::vector<float> &sum = gallery->mixed[channel];
+		sum.assign(frames, 0.0f);
+		for (Gallery::Stream *stream : {&streams[0], &streams[1]}) {
+			std::vector<float> &queue = stream->queue[channel];
+			const size_t taken = std::min(frames, queue.size());
+			for (size_t i = 0; i < taken; ++i)
+				sum[i] += queue[i];
+			queue.erase(queue.begin(), queue.begin() + taken);
+		}
+		out.data[channel] = reinterpret_cast<const uint8_t *>(sum.data());
 	}
+	for (Gallery::Stream *stream : {&streams[0], &streams[1]})
+		stream->timestamp += frames * 1'000'000'000ULL / info.samples_per_sec;
 	obs_source_output_audio(gallery->source, &out);
 }
 
-/* Passes on `to`'s audio from here on, faded in over `fadeMs`; nobody's for null. */
+/* Stops hearing a stream. The callback is taken off outside the lock: it may be waiting on it. */
+void Gallery::drop(Stream &stream)
+{
+	Stream gone;
+	{
+		std::lock_guard lock(audioMutex);
+		std::swap(gone, stream);
+	}
+	if (gone.source)
+		obs_source_remove_audio_capture_callback(gone.source, audioCapture, this);
+}
+
+/* Hears `to` from here on, faded in over `fadeMs` while the one before it fades out; nobody new for null. */
 void Gallery::listen(obs_source_t *to, uint32_t fadeMs)
 {
-	if (heard)
-		obs_source_remove_audio_capture_callback(heard, audioCapture, this);
-	heard = obs_source_get_ref(to);
-	if (!heard)
+	drop(streams[1]);
+	{
+		std::lock_guard lock(audioMutex);
+		std::swap(streams[0], streams[1]);
+		streams[1].fadeOut(fadeMs);
+		streams[0].source = obs_source_get_ref(to);
+		streams[0].gain = fadeMs ? 0.0f : 1.0f;
+		streams[0].target = 1.0f;
+		streams[0].perSecond = 1000.0f / float(std::max(fadeMs, 1u));
+	}
+	if (!to)
 		return;
-
-	gain = fadeMs ? 0.0f : 1.0f;
-	gainTarget = 1.0f;
-	gainPerSecond = fadeMs ? 1000.0f / float(fadeMs) : 0.0f;
-	obs_source_set_audio_mixers(heard, 0);
-	obs_source_add_audio_capture_callback(heard, audioCapture, this);
+	obs_source_set_audio_mixers(to, 0);
+	obs_source_add_audio_capture_callback(to, audioCapture, this);
 }
 
 /* Takes what is on screen to `dest` with `to`'s transition. */
@@ -246,12 +325,13 @@ void Gallery::clear(bool cut)
 		for (Slot *slot : {&show, &hide})
 			if (slot->transition)
 				obs_transition_clear(slot->transition);
-		listen(nullptr, 0);
+		for (Stream &stream : streams)
+			drop(stream);
 		path.clear();
 	} else {
 		go(hide, nullptr);
-		gainTarget = 0.0f;
-		gainPerSecond = hide.duration ? 1000.0f / float(hide.duration) : 1000.0f;
+		std::lock_guard lock(audioMutex);
+		streams[0].fadeOut(hide.duration);
 	}
 	item = nullptr;
 }
@@ -442,7 +522,8 @@ void *create(obs_data_t *settings, obs_source_t *source)
 void destroy(void *data)
 {
 	auto *gallery = static_cast<Gallery *>(data);
-	gallery->listen(nullptr, 0);
+	for (Gallery::Stream &stream : gallery->streams)
+		gallery->drop(stream);
 	for (Slot *slot : {&gallery->show, &gallery->hide})
 		if (slot->transition)
 			obs_source_remove_active_child(gallery->source, slot->transition);
@@ -454,13 +535,18 @@ void videoTick(void *data, float seconds)
 	auto *gallery = static_cast<Gallery *>(data);
 	std::lock_guard lock(gallery->mutex);
 
-	if (!gallery->item) {
-		/* The video that was faded out is let go of once it is off screen. */
-		if (gallery->heard && gallery->hide.transition &&
-		    obs_transition_get_time(gallery->hide.transition) >= 1.0f)
-			gallery->listen(nullptr, 0);
-		return;
+	/* A video that has faded out is let go of, whether or not it was still sending anything to fade. */
+	for (Gallery::Stream &stream : gallery->streams) {
+		bool done = false;
+		{
+			std::lock_guard audio(gallery->audioMutex);
+			done = stream.source && stream.target <= 0.0f && (stream.dropIn -= seconds) <= 0.0;
+		}
+		if (done)
+			gallery->drop(stream);
 	}
+	if (!gallery->item)
+		return;
 
 	gallery->elapsed += seconds;
 	bool leave = !gallery->video && gallery->leaveAfter >= 0.0 && gallery->elapsed >= gallery->leaveAfter;

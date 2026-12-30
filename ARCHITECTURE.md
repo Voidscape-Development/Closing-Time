@@ -1486,9 +1486,20 @@ last frame.
 **Audio.** `OBS_SOURCE_COMPOSITE` and `OBS_SOURCE_AUDIO` are mutually exclusive, and only the second
 puts a source in the mixer. So the gallery is a plain audio source: a video item is given no mixers,
 its decoded samples are tapped with an audio capture callback, scaled by a gain that ramps with the
-Show and Hide durations, and passed on through `obs_source_output_audio`. One item is heard at a
-time; an item replaced mid-play goes quiet at once rather than crossfading, and a stinger's own
-sound is not carried.
+Show and Hide durations, and passed on through `obs_source_output_audio`. A stinger's own sound is
+not carried.
+
+Two videos are heard at once during a replacement: the one up, and the one it replaced fading out
+under it (which is also what a video replaced by an image does). Their chunks arrive on separate
+threads and on separate grids, so each is queued and what both have is summed. Three things keep
+that from costing latency. A stream waits for the other only while the other is delivering -- it has
+samples queued, or sent some within 50 ms -- so a video on its own passes straight through with
+nothing queued. The sum goes out under the newer video's timestamps, so its sound stays against its
+picture however the older one's chunks fall. And the wait is bounded: during a crossfade the newer
+video is held for less than one of the older one's chunks (about 21 ms of AAC at 48 kHz), and what is
+left queued when the fade ends goes out with the next chunk. `audioMutex` is a leaf, and a callback is
+always removed outside it, since the audio thread may be holding the child's callback lock while it
+waits.
 
 ## Designer window
 

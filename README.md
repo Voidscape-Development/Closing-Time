@@ -401,7 +401,7 @@ until it is cued:
 | **Width / Height / Scale items** | The gallery's size, and how items of another size are fitted into it. |
 
 A video's sound comes through the gallery's own fader in the **Audio Mixer**, faded in and out with
-the picture. When a roll restarts, loops or is reset, a gallery it cued is emptied again.
+the picture; a video replaced by another crossfades into it. When a roll restarts, loops or is reset, a gallery it cued is emptied again.
 
 ## Building
 
