@@ -120,6 +120,8 @@ target_sources(
     src/plugin-main.cpp
     src/source/CreditsSource.cpp
     src/source/CreditsSource.hpp
+    src/source/GallerySource.cpp
+    src/source/GallerySource.hpp
     src/source/RollControl.cpp
     src/source/RollControl.hpp
     src/third-party/obs-websocket-api.h

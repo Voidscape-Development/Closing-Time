@@ -25,6 +25,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "render/FontResolution.hpp"
 #include "render/RenderThread.hpp"
 #include "source/CreditsSource.hpp"
+#include "source/GallerySource.hpp"
 #include "source/RollControl.hpp"
 #include "ui/DesignerDialog.hpp"
 
@@ -73,6 +74,7 @@ bool obs_module_load(void)
 	}
 
 	closingtime::registerCreditsSource();
+	closingtime::registerGallerySource();
 	/*
 	 * The menu lists sources by type and the designer opens them, so neither half of that
 	 * belongs to the other: the module entry point is where the two are introduced.

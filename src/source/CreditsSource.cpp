@@ -2206,6 +2206,15 @@ bool onEndingActionChanged(obs_properties_t *props, obs_property_t *, obs_data_t
 	setVisible("ea_item_scene", type == EndingActionType::SetSourceVisible);
 	setVisible("ea_item_source", type == EndingActionType::SetSourceVisible);
 	setVisible("ea_item_mode", type == EndingActionType::SetSourceVisible);
+	const bool cue = type == EndingActionType::GalleryCue;
+	const QString command = QString::fromUtf8(obs_data_get_string(settings, "ea_gallery_command"));
+	const bool leaves = cue && command != QLatin1String("clear");
+	setVisible("ea_gallery_source", cue);
+	setVisible("ea_gallery_command", cue);
+	setVisible("ea_gallery_item", cue && command == QLatin1String("show"));
+	setVisible("ea_gallery_end", leaves);
+	setVisible("ea_gallery_seconds",
+		   leaves && strcmp(obs_data_get_string(settings, "ea_gallery_end"), "fade") == 0);
 	setVisible("ea_delay", type != EndingActionType::None);
 
 	return true;
@@ -2489,6 +2498,33 @@ obs_properties_t *getProperties(void *raw)
 	obs_property_list_add_string(itemMode, obs_module_text("EndingAction.ItemMode.Show"), "enable");
 	obs_property_list_add_string(itemMode, obs_module_text("EndingAction.ItemMode.Hide"), "disable");
 	obs_property_list_add_string(itemMode, obs_module_text("EndingAction.FilterMode.Toggle"), "toggle");
+
+	obs_property_t *gallery = obs_properties_add_list(ending, "ea_gallery_source",
+							  obs_module_text("Designer.Action.Gallery"),
+							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(gallery, "", "");
+	addNamesInOrder(gallery, sourceNames([](obs_source_t *source) {
+				return strcmp(obs_source_get_unversioned_id(source), kGallerySourceId) == 0;
+			}));
+	obs_property_t *command = obs_properties_add_list(ending, "ea_gallery_command",
+							  obs_module_text("Designer.Action.GalleryCommand"),
+							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	for (const char *id : {"show", "next", "clear"})
+		obs_property_list_add_string(
+			command, obs_module_text((std::string("Designer.Action.Gallery.") + id).c_str()), id);
+	/* Typed or pasted: a path, as the gallery lists it. The designer's own editor offers a picker. */
+	obs_properties_add_path(ending, "ea_gallery_item", obs_module_text("Designer.Action.GalleryItem"),
+				OBS_PATH_FILE, nullptr, nullptr);
+	obs_property_t *galleryEnd = obs_properties_add_list(ending, "ea_gallery_end", obs_module_text("Gallery.End"),
+							     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(galleryEnd, obs_module_text("Designer.Action.GalleryEnd.Default"), "");
+	obs_property_list_add_string(galleryEnd, obs_module_text("Gallery.End.Hold"), "hold");
+	obs_property_list_add_string(galleryEnd, obs_module_text("Gallery.End.Fade"), "fade");
+	obs_property_float_set_suffix(obs_properties_add_float(ending, "ea_gallery_seconds",
+							       obs_module_text("Gallery.Seconds"), 0.1, 3600.0, 0.1),
+				      " s");
+	for (obs_property_t *property : {command, galleryEnd})
+		obs_property_set_modified_callback(property, onEndingActionChanged);
 
 	obs_property_t *delay =
 		obs_properties_add_float(ending, "ea_delay", obs_module_text("EndingAction.Delay"), 0.0, 600.0, 0.1);

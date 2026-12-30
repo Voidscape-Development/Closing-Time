@@ -166,6 +166,31 @@ ActionListEditor::ActionListEditor(QWidget *parent) : QWidget(parent)
 	hotkey = makeNameBox(details, false);
 	form->addRow(moduleText("EndingAction.Hotkey"), hotkey);
 
+	gallery = makeNameBox(details, true);
+	form->addRow(moduleText("Designer.Action.Gallery"), gallery);
+
+	galleryCommand = new QComboBox(details);
+	for (const char *command : {"show", "next", "clear"})
+		galleryCommand->addItem(moduleText((std::string("Designer.Action.Gallery.") + command).c_str()),
+					QString::fromLatin1(command));
+	form->addRow(moduleText("Designer.Action.GalleryCommand"), galleryCommand);
+
+	galleryItem = makeNameBox(details, true);
+	form->addRow(moduleText("Designer.Action.GalleryItem"), galleryItem);
+
+	galleryEnd = new QComboBox(details);
+	galleryEnd->addItem(moduleText("Designer.Action.GalleryEnd.Default"), QString());
+	galleryEnd->addItem(moduleText("Gallery.End.Hold"), QStringLiteral("hold"));
+	galleryEnd->addItem(moduleText("Gallery.End.Fade"), QStringLiteral("fade"));
+	galleryEnd->setToolTip(moduleText("Designer.Action.GalleryEnd.Tip"));
+	form->addRow(moduleText("Gallery.End"), galleryEnd);
+
+	gallerySeconds = new QDoubleSpinBox(details);
+	gallerySeconds->setRange(0.1, 3600.0);
+	gallerySeconds->setDecimals(1);
+	gallerySeconds->setSuffix(QStringLiteral(" s"));
+	form->addRow(moduleText("Gallery.Seconds"), gallerySeconds);
+
 	delay = new QDoubleSpinBox(details);
 	delay->setRange(0.0, 3600.0);
 	delay->setDecimals(2);
@@ -192,6 +217,12 @@ ActionListEditor::ActionListEditor(QWidget *parent) : QWidget(parent)
 			refreshFilters(filterName->currentText());
 	});
 
+	/* Likewise the items: the chosen gallery's own list. */
+	connect(gallery, &QComboBox::currentTextChanged, this, [this] {
+		if (!loading)
+			refreshGalleryItems(valueOf(galleryItem));
+	});
+
 	const auto edited = [this] {
 		if (loading)
 			return;
@@ -204,11 +235,12 @@ ActionListEditor::ActionListEditor(QWidget *parent) : QWidget(parent)
 		emit changed();
 	};
 
-	for (QComboBox *box : {type, itemMode, filterMode, hotkey})
+	for (QComboBox *box : {type, itemMode, filterMode, hotkey, galleryCommand, galleryEnd})
 		connect(box, &QComboBox::currentIndexChanged, this, edited);
-	for (QComboBox *box : {scene, itemScene, itemSource, filterSource, filterName})
+	for (QComboBox *box : {scene, itemScene, itemSource, filterSource, filterName, gallery, galleryItem})
 		connect(box, &QComboBox::currentTextChanged, this, edited);
-	connect(delay, &QDoubleSpinBox::valueChanged, this, edited);
+	for (QDoubleSpinBox *box : {delay, gallerySeconds})
+		connect(box, &QDoubleSpinBox::valueChanged, this, edited);
 
 	refreshChoices();
 	rebuildList(-1);
@@ -221,6 +253,7 @@ void ActionListEditor::refreshChoices()
 	const QSignalBlocker blockItemSource(itemSource);
 	const QSignalBlocker blockFilterSource(filterSource);
 	const QSignalBlocker blockHotkey(hotkey);
+	const QSignalBlocker blockGallery(gallery);
 
 	scene->clear();
 	itemScene->clear();
@@ -242,6 +275,7 @@ void ActionListEditor::refreshChoices()
 	struct Names {
 		QStringList items;
 		QStringList filterable;
+		QStringList galleries;
 	} names;
 
 	obs_enum_all_sources(
@@ -259,6 +293,8 @@ void ActionListEditor::refreshChoices()
 			/* Anything that can carry filters. */
 			if (kind != OBS_SOURCE_TYPE_FILTER && kind != OBS_SOURCE_TYPE_TRANSITION)
 				found->filterable.append(text);
+			if (strcmp(obs_source_get_unversioned_id(source), kGallerySourceId) == 0)
+				found->galleries.append(text);
 			return true;
 		},
 		&names);
@@ -273,6 +309,11 @@ void ActionListEditor::refreshChoices()
 	filterSource->clear();
 	for (const QString &text : names.filterable)
 		filterSource->addItem(text, text);
+
+	naturalSort(names.galleries);
+	gallery->clear();
+	for (const QString &text : names.galleries)
+		gallery->addItem(text, text);
 
 	hotkey->clear();
 	hotkey->addItem(QString(), QString());
@@ -320,6 +361,23 @@ void ActionListEditor::refreshFilters(const QString &keep)
 	}
 
 	selectValue(filterName, keep);
+}
+
+void ActionListEditor::refreshGalleryItems(const QString &keep)
+{
+	const QSignalBlocker block(galleryItem);
+	galleryItem->clear();
+
+	OBSSourceAutoRelease target = obs_get_source_by_name(valueOf(gallery).toUtf8().constData());
+	calldata_t data{};
+	calldata_init(&data);
+	if (target && proc_handler_call(obs_source_get_proc_handler(target), "items", &data))
+		for (const QString &path :
+		     QString::fromUtf8(calldata_string(&data, "items")).split(QLatin1Char('\n'), Qt::SkipEmptyParts))
+			galleryItem->addItem(path.section(QLatin1Char('/'), -1), path);
+	calldata_free(&data);
+
+	selectValue(galleryItem, keep);
 }
 
 void ActionListEditor::setActions(const QVector<EndingActionConfig> &actions)
@@ -398,6 +456,11 @@ void ActionListEditor::showSelected()
 		}
 		hotkey->setCurrentIndex(std::max(0, index));
 	}
+	selectValue(gallery, action.gallerySourceName);
+	refreshGalleryItems(action.galleryItem);
+	galleryCommand->setCurrentIndex(std::max(0, galleryCommand->findData(action.galleryCommand)));
+	galleryEnd->setCurrentIndex(std::max(0, galleryEnd->findData(action.galleryEnd)));
+	gallerySeconds->setValue(action.gallerySeconds);
 	delay->setValue(action.delay);
 	loading = false;
 
@@ -420,6 +483,11 @@ void ActionListEditor::storeSelected()
 	action.filterName = valueOf(filterName);
 	action.filterMode = static_cast<FilterToggleMode>(filterMode->currentData().toInt());
 	EndingActionConfig::decodeHotkey(hotkey->currentData().toString(), &action.hotkeyName, &action.hotkeyPartner);
+	action.gallerySourceName = valueOf(gallery);
+	action.galleryCommand = galleryCommand->currentData().toString();
+	action.galleryItem = valueOf(galleryItem);
+	action.galleryEnd = galleryEnd->currentData().toString();
+	action.gallerySeconds = gallerySeconds->value();
 	action.delay = delay->value();
 }
 
@@ -439,6 +507,13 @@ void ActionListEditor::applyVisibility()
 	show(filterName, kind == EndingActionType::SetFilterEnabled);
 	show(filterMode, kind == EndingActionType::SetFilterEnabled);
 	show(hotkey, kind == EndingActionType::FireHotkey);
+	const bool cue = kind == EndingActionType::GalleryCue;
+	const bool leaves = cue && galleryCommand->currentData().toString() != QLatin1String("clear");
+	show(gallery, cue);
+	show(galleryCommand, cue);
+	show(galleryItem, cue && galleryCommand->currentData().toString() == QLatin1String("show"));
+	show(galleryEnd, leaves);
+	show(gallerySeconds, leaves && galleryEnd->currentData().toString() == QLatin1String("fade"));
 	show(revertNote, EndingActionConfig::isRevertible(kind));
 }
 

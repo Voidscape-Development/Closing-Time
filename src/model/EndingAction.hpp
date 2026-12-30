@@ -52,7 +52,12 @@ enum class EndingActionType {
 	 * it. What "a background source becomes active" is, said in OBS's own terms.
 	 */
 	SetSourceVisible,
+	/* Tells a Closing Gallery source to bring an item in, move to its next one, or go empty. */
+	GalleryCue,
 };
+
+/* The Closing Gallery's source id, as it appears in scene collections. Must never change. */
+inline constexpr const char *kGallerySourceId = "closing_time_gallery";
 
 const char *endingActionId(EndingActionType type);
 EndingActionType endingActionFromId(const char *id, EndingActionType fallback = EndingActionType::None);
@@ -102,6 +107,17 @@ struct EndingActionConfig {
 	QString itemSceneName;
 	QString itemSourceName;
 	FilterToggleMode itemMode = FilterToggleMode::Enable;
+
+	/*
+	 * GalleryCue. The command is the gallery's own proc name -- "show", "next" or "clear" -- and
+	 * `galleryItem` the file "show" brings in. `galleryEnd` says how the item leaves: "" as the
+	 * gallery is set, "hold" until the next cue, or "fade" out after `gallerySeconds`.
+	 */
+	QString gallerySourceName;
+	QString galleryCommand = QStringLiteral("show");
+	QString galleryItem;
+	QString galleryEnd;
+	double gallerySeconds = 5.0;
 
 	/*
 	 * Ending-action fields live as "ea_"-prefixed keys on the source settings rather than
@@ -165,9 +181,12 @@ struct EndingActionConfig {
  */
 class ActionJournal {
 public:
-	/* A filter's enabled state, or a scene item's visibility, as it was before an action changed it. */
+	/*
+	 * A filter's enabled state, or a scene item's visibility, as it was before an action changed it;
+	 * or a gallery an action put something on, which is put back by emptying it.
+	 */
 	struct Entry {
-		enum class Kind { Filter, SceneItem };
+		enum class Kind { Filter, SceneItem, Gallery };
 		Kind kind = Kind::Filter;
 		/* The filter itself, or the scene the item sits in (a group's own scene for an item in one). */
 		obs_weak_source_t *target = nullptr;

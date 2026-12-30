@@ -5,7 +5,7 @@ left for later. Read this before changing the render path or the persistence for
 
 ## What it is
 
-One OBS source type.
+Two OBS source types: the roll, and a gallery the roll can cue (see *Closing Gallery*).
 
 **Credits Marquee** (`closing_time_credits`) scrolls a designed credit roll up the canvas and fires
 a configurable action when the roll clears the frame. It is authored in a designer window of its
@@ -79,6 +79,7 @@ src/
     FontResolution.{hpp,cpp} registering a document's fonts, standing in for the rest, reporting what is left
   source/
     CreditsSource.{hpp,cpp} obs_source_info: playback, picture residency, draw, hotkeys, properties
+    GallerySource.{hpp,cpp} the Closing Gallery: cued images and videos behind two transitions
     RollControl.{hpp,cpp}   the obs-websocket vendor
   third-party/
     obs-websocket-api.h     obs-websocket's vendor API, as published
@@ -1449,6 +1450,45 @@ hid it.
 An edit to an Action section is a content edit like any other — it lays the roll out again and a
 running roll starts over, putting back what it had changed. The layout for the edit lands a moment
 after the re-arm, and anything due in that moment is caught up on the next tick rather than skipped.
+
+### Closing Gallery
+
+`closing_time_gallery` is a second source: a list of images and videos that shows nothing until an
+item is cued, modelled on Sponsor-Integration's Picture Gallery with the rotation taken out.
+
+**A cue is an action type, not a section type.** `EndingActionType::GalleryCue` names a gallery, a
+command (`show`, `next`, `clear`), an item and how it leaves. That gives it the marker's line, the
+roll-time delay and the restart revert for nothing, and lets the ending action cue a gallery too. A
+section type of its own would have been the same marker with one action hard-wired into it.
+
+**The action and the source only meet through procs.** `EndingAction.cpp` looks the source up by
+name and calls the proc the command names; the editor asks `items` for the picker. `model/` and
+`ui/` therefore know the gallery's id (`kGallerySourceId`) and nothing else about it, and a script
+has exactly the surface the roll has. A cue is journaled as `ActionJournal::Entry::Kind::Gallery`
+and put back by `clear(cut = true)`: emptied at once, with `next` counting from the top again.
+
+**Two private transitions, Show and Hide**, each Cut, Fade or a copy of a scene transition from the
+frontend. One is on screen at a time; a cue that needs the other hands it what the first is showing
+(`Gallery::go`) before starting it. Both are active children for the gallery's whole life, so an
+item passed between them never drops to zero activations. The frontend's transition list may only
+be read on the UI thread and `update` can come from anywhere, so (re)making the transitions is a
+task queued there (`queueSync`), re-run when the list changes, when loading finishes -- sources load
+before scene transitions -- and when the copied transition is edited. A copy is remade only when the
+transition's id or settings moved, since remaking a stinger reopens its video.
+
+**An item is a private `image_source` or `ffmpeg_source`** created by the cue and owned by the
+transition drawing it; the gallery keeps a reference only to ask a video where it is. Videos are
+made with `restart_on_activate` off, so they play from the cue rather than from an activation.
+Leaving by itself is decided in `video_tick`: an image after its time, a video when its state says
+it ended -- or a Hide's length before that, where the duration is known, so the fade lands on the
+last frame.
+
+**Audio.** `OBS_SOURCE_COMPOSITE` and `OBS_SOURCE_AUDIO` are mutually exclusive, and only the second
+puts a source in the mixer. So the gallery is a plain audio source: a video item is given no mixers,
+its decoded samples are tapped with an audio capture callback, scaled by a gain that ramps with the
+Show and Hide durations, and passed on through `obs_source_output_audio`. One item is heard at a
+time; an item replaced mid-play goes quiet at once rather than crossfading, and a stinger's own
+sound is not carried.
 
 ## Designer window
 
