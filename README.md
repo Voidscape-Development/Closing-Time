@@ -1,11 +1,14 @@
 # Closing Time
 
 An OBS Studio plugin for the graphics a broadcast puts at the end of the thing it is showing.
-It adds one source:
+It adds two sources:
 
 - **Credits Marquee** — a rolling credits sequence you design section by section, with logos,
   multi-column lists, sticky closing cards, and a configurable action that fires once the roll
   clears the screen.
+
+- **Closing Gallery** — images and videos that stay off screen until they are cued, so a roll can
+  bring a sponsor's logo or a clip up at a given credit. See [Closing Gallery](#closing-gallery).
 
 Typefaces, panels, gradients, logos, the font bundle and the machine-wide style library are all
 part of it, so one house style dresses a whole roll.
@@ -363,6 +366,7 @@ says so — Closing Time can:
   (everywhere it appears, nested scenes and groups included), or restart the roll;
 - show, hide or toggle another source, in one scene or in every scene that holds it;
 - trigger any existing OBS hotkey by name;
+- cue a [Closing Gallery](#closing-gallery);
 - enable, disable or toggle a filter on any source — handy for kicking off a stinger or a
   fade to black;
 - with an optional delay before it fires.
@@ -373,6 +377,31 @@ actions** in the designer, each with a delay of its own.
 Regardless of the action chosen, the source emits a `credits_finished` signal, and a global
 `closing_time_finished` signal fires too, so scripts and other plugins can react. Looping
 and ending actions are mutually exclusive — a looping roll never ends.
+
+## Closing Gallery
+
+Add a **Closing Gallery** source, list its images and videos (a directory adds everything in it,
+in name order), and place it in the scene wherever the pictures should appear. It shows nothing
+until it is cued:
+
+- from a roll: an **Action** section with **Cue A Closing Gallery** — *show an item* (picked from
+  the gallery's list), *show the next item*, or *clear the gallery* — fired when the marker crosses
+  its line, like any other action. The ending action can cue it too;
+- from the **Show Next Gallery Item** and **Clear Gallery** hotkeys, or the buttons of the same
+  name in its properties;
+- from a script or obs-websocket, through the source's procs: `show(path, end, seconds)`,
+  `next(end, seconds)` and `clear(cut)`.
+
+| Setting | What it does |
+|---|---|
+| **After an item comes in** | *Hold it until the next cue*, or *Fade it out after a time*. This is the gallery's default; each cue can keep it or ask for the other one, with a time of its own. |
+| **Fade out after** | How long an image stays up before it fades out by itself. A video that fades out plays through once and fades at its end instead. |
+| **A held video, at its end** | Stays on its last frame, loops, or fades out. |
+| **Show / Hide transition** | Cut, Fade, or any transition set up in the **Scene Transitions** dock; the gallery plays its own copy and follows edits made to it. Show brings an item in (over the one before it, if there is one); Hide takes the gallery to nothing. |
+| **Width / Height / Scale items** | The gallery's size, and how items of another size are fitted into it. |
+
+A video's sound comes through the gallery's own fader in the **Audio Mixer**, faded in and out with
+the picture; a video replaced by another crossfades into it. When a roll restarts, loops or is reset, a gallery it cued is emptied again.
 
 ## Building
 

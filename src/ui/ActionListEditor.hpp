@@ -62,6 +62,7 @@ private:
 	void storeSelected();
 	void applyVisibility();
 	void refreshFilters(const QString &keep);
+	void refreshGalleryItems(const QString &keep);
 	QString itemLabel(const EndingActionConfig &action) const;
 
 	void addAction();
@@ -89,6 +90,11 @@ private:
 	QComboBox *filterName = nullptr;
 	QComboBox *filterMode = nullptr;
 	QComboBox *hotkey = nullptr;
+	QComboBox *gallery = nullptr;
+	QComboBox *galleryCommand = nullptr;
+	QComboBox *galleryItem = nullptr;
+	QComboBox *galleryEnd = nullptr;
+	QDoubleSpinBox *gallerySeconds = nullptr;
 	QDoubleSpinBox *delay = nullptr;
 	QLabel *revertNote = nullptr;
 	QLabel *emptyNote = nullptr;

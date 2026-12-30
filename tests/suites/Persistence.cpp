@@ -165,6 +165,15 @@ Section distinctive(SectionType type)
 		filter.hotkeyName = QStringLiteral("name");
 		filter.hotkeyPartner = QStringLiteral("partner");
 		section.actions.append(filter);
+
+		EndingActionConfig cue;
+		cue.type = EndingActionType::GalleryCue;
+		cue.gallerySourceName = QStringLiteral("Sponsors");
+		cue.galleryCommand = QStringLiteral("next");
+		cue.galleryItem = QStringLiteral("/logos/one.png");
+		cue.galleryEnd = QStringLiteral("fade");
+		cue.gallerySeconds = 7.5;
+		section.actions.append(cue);
 	}
 
 	/*

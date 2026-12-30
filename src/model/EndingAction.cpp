@@ -47,6 +47,7 @@ const IdName kEndingActions[] = {
 	{EndingActionType::FireHotkey, "fire_hotkey", "Trigger A Hotkey"},
 	{EndingActionType::SetFilterEnabled, "set_filter_enabled", "Toggle A Filter"},
 	{EndingActionType::SetSourceVisible, "set_source_visible", "Show/Hide A Source"},
+	{EndingActionType::GalleryCue, "gallery_cue", "Cue A Closing Gallery"},
 };
 
 /*
@@ -226,6 +227,35 @@ void setSourceVisible(const EndingActionConfig &config, ActionJournal *journal)
 				: qUtf8Printable(QStringLiteral("scene '%1'").arg(config.itemSceneName)));
 }
 
+/* Calls one of a Closing Gallery's procs; see GallerySource.cpp for what each takes. */
+void callGallery(obs_source_t *gallery, const char *command, const EndingActionConfig *config)
+{
+	calldata_t data{};
+	calldata_init(&data);
+	if (config) {
+		calldata_set_string(&data, "path", config->galleryItem.toUtf8().constData());
+		calldata_set_string(&data, "end", config->galleryEnd.toUtf8().constData());
+		calldata_set_float(&data, "seconds", config->gallerySeconds);
+	}
+	calldata_set_bool(&data, "cut", !config);
+	proc_handler_call(obs_source_get_proc_handler(gallery), command, &data);
+	calldata_free(&data);
+}
+
+void cueGallery(const EndingActionConfig &config, ActionJournal *journal)
+{
+	const QByteArray name = config.gallerySourceName.toUtf8();
+	OBSSourceAutoRelease gallery = obs_get_source_by_name(name.constData());
+	if (!gallery || strcmp(obs_source_get_unversioned_id(gallery), kGallerySourceId) != 0) {
+		obs_log(LOG_WARNING, "action: closing gallery '%s' not found", name.constData());
+		return;
+	}
+
+	if (journal && config.galleryCommand != QLatin1String("clear"))
+		journal->record(ActionJournal::Entry::Kind::Gallery, gallery, 0, false);
+	callGallery(gallery, config.galleryCommand.toUtf8().constData(), &config);
+}
+
 struct HotkeySearch {
 	const char *name;
 	const char *partner;
@@ -333,6 +363,9 @@ void runOnUiThread(void *param)
 		break;
 	case EndingActionType::SetSourceVisible:
 		setSourceVisible(config, deferred->journal.get());
+		break;
+	case EndingActionType::GalleryCue:
+		cueGallery(config, deferred->journal.get());
 		break;
 	}
 
@@ -457,6 +490,11 @@ void EndingActionConfig::save(obs_data_t *data, const char *prefix) const
 	obs_data_set_string(data, key("item_scene").c_str(), itemSceneName.toUtf8().constData());
 	obs_data_set_string(data, key("item_source").c_str(), itemSourceName.toUtf8().constData());
 	obs_data_set_string(data, key("item_mode").c_str(), filterToggleModeId(itemMode));
+	obs_data_set_string(data, key("gallery_source").c_str(), gallerySourceName.toUtf8().constData());
+	obs_data_set_string(data, key("gallery_command").c_str(), galleryCommand.toUtf8().constData());
+	obs_data_set_string(data, key("gallery_item").c_str(), galleryItem.toUtf8().constData());
+	obs_data_set_string(data, key("gallery_end").c_str(), galleryEnd.toUtf8().constData());
+	obs_data_set_double(data, key("gallery_seconds").c_str(), gallerySeconds);
 }
 
 void EndingActionConfig::load(obs_data_t *data, const char *prefix)
@@ -480,6 +518,17 @@ void EndingActionConfig::load(obs_data_t *data, const char *prefix)
 	itemMode =
 		filterToggleModeFromId(obs_data_get_string(data, key("item_mode").c_str()), FilterToggleMode::Enable);
 
+	gallerySourceName = QString::fromUtf8(obs_data_get_string(data, key("gallery_source").c_str()));
+	galleryCommand = QString::fromUtf8(obs_data_get_string(data, key("gallery_command").c_str()));
+	galleryItem = QString::fromUtf8(obs_data_get_string(data, key("gallery_item").c_str()));
+	galleryEnd = QString::fromUtf8(obs_data_get_string(data, key("gallery_end").c_str()));
+	gallerySeconds = obs_data_get_double(data, key("gallery_seconds").c_str());
+	/* An action saved before galleries existed has neither. */
+	if (galleryCommand.isEmpty())
+		galleryCommand = QStringLiteral("show");
+	if (gallerySeconds <= 0.0)
+		gallerySeconds = 5.0;
+
 	if (delay < 0.0)
 		delay = 0.0;
 }
@@ -490,6 +539,8 @@ void EndingActionConfig::defaults(obs_data_t *data)
 	obs_data_set_default_double(data, "ea_delay", 0.0);
 	obs_data_set_default_string(data, "ea_filter_mode", "enable");
 	obs_data_set_default_string(data, "ea_item_mode", "enable");
+	obs_data_set_default_string(data, "ea_gallery_command", "show");
+	obs_data_set_default_double(data, "ea_gallery_seconds", 5.0);
 }
 
 void EndingActionConfig::execute(obs_source_t *self, const std::shared_ptr<ActionJournal> &journal) const
@@ -517,7 +568,8 @@ bool EndingActionConfig::isRevertible(EndingActionType type)
 	 * itself is reset by being hidden when it starts on show, and a revert that showed it again
 	 * would start it again -- straight back into the action that hid it.
 	 */
-	return type == EndingActionType::SetFilterEnabled || type == EndingActionType::SetSourceVisible;
+	return type == EndingActionType::SetFilterEnabled || type == EndingActionType::SetSourceVisible ||
+	       type == EndingActionType::GalleryCue;
 }
 
 QString EndingActionConfig::summary() const
@@ -551,6 +603,13 @@ QString EndingActionConfig::summary() const
 		if (!itemSourceName.isEmpty())
 			return QStringLiteral("%1 %2").arg(modeWord(itemMode, "Show", "Hide"), itemSourceName);
 		break;
+	case EndingActionType::GalleryCue:
+		if (gallerySourceName.isEmpty())
+			break;
+		if (galleryCommand == QLatin1String("show"))
+			return QStringLiteral("%1: %2").arg(gallerySourceName,
+							    galleryItem.section(QLatin1Char('/'), -1));
+		return QStringLiteral("%1: %2").arg(gallerySourceName, galleryCommand);
 	default:
 		break;
 	}
@@ -617,6 +676,9 @@ void ActionJournal::revertNow()
 			continue;
 
 		switch (it->kind) {
+		case Entry::Kind::Gallery:
+			callGallery(target, "clear", nullptr);
+			break;
 		case Entry::Kind::Filter:
 			obs_source_set_enabled(target, it->previous);
 			break;
